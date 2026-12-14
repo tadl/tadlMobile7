@@ -77,19 +77,21 @@ export class ListsService {
   private userListsFetches = new Map<string, Observable<AspenUserList[]>>();
 
   fetchUserLists(): Observable<AspenUserList[]> {
-    const snap = this.auth.snapshot();
-    const accountId = (snap?.activeAccountId ?? '').toString().trim();
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) return throwError(() => new Error('not_logged_in'));
+    const accountId = session.accountId;
     const cacheKey = `lists:user:${accountId || 'none'}`;
 
     const cached$ = from(this.cache.read<AspenUserList[]>(cacheKey)).pipe(
       filter((v): v is AspenUserList[] => Array.isArray(v))
     );
 
-    let network$ = this.userListsFetches.get(accountId);
+    const requestKey = `${session.revision}:${accountId}`;
+    let network$ = this.userListsFetches.get(requestKey);
     if (!network$) {
       const request$: Observable<AspenUserList[]> = this.callListApi('getUserLists').pipe(
         map((r: any) => {
-          if (!r?.success || !Array.isArray(r?.lists)) {
+          if (r?.success !== true || !Array.isArray(r?.lists)) {
             throw new Error(typeof r?.message === 'string' ? r.message : 'Could not refresh reading lists.');
           }
           const lists = r.lists;
@@ -102,17 +104,17 @@ export class ListsService {
           if (accountId) this.cache.write(cacheKey, lists).catch(() => {});
         }),
         finalize(() => {
-          if (this.userListsFetches.get(accountId) === request$) {
-            this.userListsFetches.delete(accountId);
+          if (this.userListsFetches.get(requestKey) === request$) {
+            this.userListsFetches.delete(requestKey);
           }
         }),
         shareReplay({ bufferSize: 1, refCount: true })
       );
-      this.userListsFetches.set(accountId, request$);
+      this.userListsFetches.set(requestKey, request$);
       network$ = request$;
     }
 
-    return concat(cached$, network$);
+    return concat(cached$, network$).pipe(filter(() => this.auth.isActiveProfileSession(session)));
   }
 
   fetchListTitles(
@@ -123,8 +125,9 @@ export class ListsService {
     const id = (listId ?? '').toString().trim();
     if (!id) return throwError(() => new Error('missing_list_id'));
 
-    const snap = this.auth.snapshot();
-    const accountId = (snap?.activeAccountId ?? '').toString().trim();
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) return throwError(() => new Error('not_logged_in'));
+    const accountId = session.accountId;
     const cacheKey = `lists:titles:${accountId || 'none'}:${id}:${Math.max(
       1,
       Number(page) || 1
@@ -144,7 +147,7 @@ export class ListsService {
           throw new Error('Could not refresh reading list titles.');
         }
         return {
-          success: !!r?.success,
+          success: r?.success === true,
           listTitle: typeof r?.listTitle === 'string' ? r.listTitle : undefined,
           listDescription:
             typeof r?.listDescription === 'string'
@@ -175,7 +178,7 @@ export class ListsService {
       })
     );
 
-    return concat(cached$, network$);
+    return concat(cached$, network$).pipe(filter(() => this.auth.isActiveProfileSession(session)));
   }
 
   removeTitlesFromList(
@@ -268,7 +271,7 @@ export class ListsService {
     const listId = (r?.listId ?? r?.id ?? '').toString().trim();
     const listTitle = (r?.listTitle ?? '').toString().trim();
     return {
-      success: !!r?.success,
+      success: r?.success === true,
       message: typeof r?.message === 'string' ? r.message : undefined,
       listId: listId || undefined,
       listTitle: listTitle || undefined,
@@ -285,20 +288,22 @@ export class ListsService {
     extraParams?: Record<string, string>
   ): Observable<any> {
     const snap = this.auth.snapshot();
-    if (!snap.isLoggedIn || !snap.activeAccountId || !snap.activeAccountMeta) {
+    const session = this.auth.captureActiveProfileSession();
+    if (!session || !snap.isLoggedIn || !snap.activeAccountId || !snap.activeAccountMeta) {
       return throwError(() => new Error('not_logged_in'));
     }
 
     return from(this.accounts.getPassword(snap.activeAccountId)).pipe(
       switchMap((password) => {
+        if (!this.auth.isActiveProfileSession(session)) return throwError(() => new Error('account_changed'));
         if (!password) return throwError(() => new Error('missing_password'));
 
         let params = new HttpParams().set('method', method);
-        for (const [k, v] of Object.entries(extraParams ?? {})) {
-          params = params.set(k, (v ?? '').toString());
-        }
-
         const body = new URLSearchParams();
+        for (const [key, value] of Object.entries(extraParams ?? {})) {
+          if (method.startsWith('get')) params = params.set(key, value);
+          else body.set(key, value);
+        }
         body.set('username', snap.activeAccountMeta!.username);
         body.set('password', password);
 
@@ -312,7 +317,10 @@ export class ListsService {
             body.toString(),
             { params, headers }
           )
-          .pipe(map((raw) => raw?.result ?? raw));
+          .pipe(
+            filter(() => this.auth.isActiveProfileSession(session)),
+            map((raw) => raw?.result ?? raw)
+          );
       })
     );
   }

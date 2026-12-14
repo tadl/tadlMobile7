@@ -1,4 +1,9 @@
-import { Component, inject, ChangeDetectionStrategy } from '@angular/core';
+import {
+  Component,
+  inject,
+  ChangeDetectionStrategy,
+  OnDestroy,
+} from '@angular/core';
 
 import { ActivatedRoute, Router } from '@angular/router';
 import {
@@ -8,7 +13,7 @@ import {
   AlertController,
   type ActionSheetButton,
 } from '@ionic/angular/lazy';
-import { finalize } from 'rxjs';
+import { EMPTY, Subscription, finalize, switchMap } from 'rxjs';
 
 import { Globals } from '../../globals';
 import { ToastService } from '../../services/toast.service';
@@ -20,10 +25,12 @@ import { ItemDetailComponent } from '../../components/item-detail/item-detail.co
 import type { AspenSearchHit } from '../../services/search.service';
 import { ListsService, type AspenUserList } from '../../services/lists.service';
 import { HoldsService } from '../../services/holds.service';
-import { AuthService } from '../../services/auth.service';
+import {
+  AuthService,
+  type ActiveProfileSession,
+} from '../../services/auth.service';
 import { FormatFamilyService } from '../../services/format-family.service';
 import { ListLookupService } from '../../services/list-lookup.service';
-import { SwitchUserModalComponent } from '../../components/switch-user-modal/switch-user-modal.component';
 import {
   HoldSupportService,
   HoldTargetOption,
@@ -37,7 +44,7 @@ import {
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [IonicModule],
 })
-export class FeaturedCategoryPage {
+export class FeaturedCategoryPage implements OnDestroy {
   globals = inject(Globals);
   private route = inject(ActivatedRoute);
   private featured = inject(FeaturedService);
@@ -63,7 +70,19 @@ export class FeaturedCategoryPage {
   totalPages = 1;
   pageSize = 20;
   infiniteDisabled = true;
-  actionBusyByKey: Record<string, boolean> = {};
+  private readonly rowActions = new Map<string, ActiveProfileSession>();
+  private readonly pages = new Map<number, FeaturedRecord[]>();
+  private pageRequest?: Subscription;
+  private destroyed = false;
+
+  ngOnDestroy() {
+    this.destroyed = true;
+    this.pageRequest?.unsubscribe();
+  }
+
+  ionViewDidLeave() {
+    this.pageRequest?.unsubscribe();
+  }
 
   ionViewWillEnter() {
     this.categoryId = (this.route.snapshot.paramMap.get('id') ?? '')
@@ -77,89 +96,73 @@ export class FeaturedCategoryPage {
   }
 
   refresh(ev?: any) {
-    if (this.loading) {
-      ev?.target?.complete?.();
-      return;
-    }
+    this.pageRequest?.unsubscribe();
+    this.pages.clear();
+    this.items = [];
+    this.infiniteDisabled = true;
+    this.page = 1;
+    this.totalPages = 1;
     if (!this.categoryId) {
       this.toast.presentToast('Invalid featured category.');
       ev?.target?.complete?.();
       return;
     }
+    this.loadPage(1, ev);
+  }
 
-    this.loading = true;
-    this.page = 1;
-    this.totalPages = 1;
-    this.infiniteDisabled = true;
+  loadMore(ev: any) {
+    if (
+      this.loadingMore ||
+      this.loading ||
+      this.infiniteDisabled ||
+      this.page >= this.totalPages
+    ) {
+      ev?.target?.complete?.();
+      return;
+    }
+    this.loadPage(this.page + 1, ev);
+  }
 
-    this.featured
-      .fetchBrowseCategoryPage(this.categoryId, this.page, this.pageSize)
+  private loadPage(page: number, ev?: any) {
+    const session = this.auth.captureActiveProfileSession();
+    const categoryId = this.categoryId;
+    this.loading = page === 1;
+    this.loadingMore = page > 1;
+    const isCurrent = () =>
+      !this.destroyed &&
+      this.categoryId === categoryId &&
+      (session
+        ? this.auth.isActiveProfileSession(session)
+        : !this.auth.captureActiveProfileSession());
+    this.pageRequest = this.featured
+      .fetchBrowseCategoryPage(categoryId, page, this.pageSize)
       .pipe(
         finalize(() => {
-          this.loading = false;
+          this.loading = this.loadingMore = false;
           ev?.target?.complete?.();
         })
       )
       .subscribe({
         next: (res) => {
-          if (!res?.success) {
-            this.items = [];
+          if (!isCurrent()) return;
+          if (!res?.success || !Array.isArray(res.items)) {
             this.toast.presentToast(
               res?.message || 'Could not load featured titles.'
             );
             return;
           }
-          this.categoryTitle =
-            (res?.title ?? this.categoryTitle).toString().trim() ||
-            this.categoryTitle;
-          this.page = Number(res.pageCurrent || 1);
-          this.totalPages = Number(res.pageTotal || 1);
-          this.items = Array.isArray(res.items) ? res.items : [];
-          this.infiniteDisabled = !(this.page < this.totalPages);
+          this.categoryTitle = res.title?.trim() || this.categoryTitle;
+          this.page = page;
+          this.totalPages = Number(res.pageTotal || page);
+          // A page can emit twice. A fresh empty page also replaces the cached rows.
+          this.pages.set(page, res.items);
+          this.items = Array.from(this.pages.values()).flat();
+          this.infiniteDisabled = this.page >= this.totalPages;
         },
         error: () => {
-          this.items = [];
-          this.toast.presentToast('Could not load featured titles.');
+          if (isCurrent())
+            this.toast.presentToast('Could not load featured titles.');
         },
-      });
-  }
-
-  loadMore(ev: any) {
-    if (this.loadingMore || this.loading || this.infiniteDisabled) {
-      ev?.target?.complete?.();
-      return;
-    }
-    if (this.page >= this.totalPages) {
-      this.infiniteDisabled = true;
-      ev?.target?.complete?.();
-      return;
-    }
-
-    this.loadingMore = true;
-    const nextPage = this.page + 1;
-    this.featured
-      .fetchBrowseCategoryPage(this.categoryId, nextPage, this.pageSize)
-      .pipe(
-        finalize(() => {
-          this.loadingMore = false;
-          ev?.target?.complete?.();
-        })
-      )
-      .subscribe({
-        next: (res) => {
-          if (!res?.success) {
-            this.toast.presentToast(
-              res?.message || 'Could not load more featured titles.'
-            );
-            return;
-          }
-          this.page = Number(res.pageCurrent || nextPage);
-          this.totalPages = Number(res.pageTotal || this.totalPages);
-          this.items = [...this.items, ...(res.items ?? [])];
-          this.infiniteDisabled = !(this.page < this.totalPages);
-        },
-        error: () =>
-          this.toast.presentToast('Could not load more featured titles.'),
       });
   }
 
@@ -222,9 +225,11 @@ export class FeaturedCategoryPage {
       return;
     }
 
+    const session = this.auth.captureActiveProfileSession();
     const buttons: ActionSheetButton[] = [];
-    if (this.auth.snapshot()?.isLoggedIn && this.canPlaceHoldFromHit(hit)) {
+    if (session && this.canPlaceHoldFromHit(hit)) {
       const hasCachedHold = await this.hasCachedHoldForGroupedWork(hit);
+      if (!this.isCurrentActionSession(session)) return;
       if (hasCachedHold) {
         buttons.push({
           text: 'On hold',
@@ -234,7 +239,7 @@ export class FeaturedCategoryPage {
       } else {
         buttons.push({
           text: 'Place Hold',
-          handler: () => this.placeHoldFromHit(hit),
+          handler: () => this.placeHoldFromHit(hit, session),
         });
       }
     }
@@ -247,11 +252,12 @@ export class FeaturedCategoryPage {
       { text: 'Close', role: 'cancel' }
     );
 
-    if (this.auth.snapshot()?.isLoggedIn) {
+    if (session) {
       const hasLists = await this.canAddToList();
+      if (!this.isCurrentActionSession(session)) return;
       buttons.splice(buttons.length - 2, 0, {
         text: hasLists ? 'Add to List' : 'New List',
-        handler: () => this.addHitToList(hit),
+        handler: () => this.addHitToList(hit, session),
       });
     }
 
@@ -259,6 +265,10 @@ export class FeaturedCategoryPage {
       header: hit.title || 'Featured Item',
       buttons,
     });
+    if (this.destroyed || (session && !this.isCurrentActionSession(session))) {
+      sheet.remove();
+      return;
+    }
     await sheet.present();
   }
 
@@ -315,15 +325,14 @@ export class FeaturedCategoryPage {
     await modal.present();
   }
 
-  private async addHitToList(hit: AspenSearchHit): Promise<void> {
+  private async addHitToList(
+    hit: AspenSearchHit,
+    session: ActiveProfileSession
+  ): Promise<void> {
+    if (!this.isCurrentActionSession(session)) return;
     const recordId = (hit?.key ?? '').toString().trim();
     if (!recordId) {
       this.toast.presentToast('This record is missing an id.');
-      return;
-    }
-
-    if (!this.auth.snapshot()?.isLoggedIn) {
-      this.toast.presentToast('Log in to add items to lists.');
       return;
     }
 
@@ -331,20 +340,22 @@ export class FeaturedCategoryPage {
     let lastListUsed: string | null = null;
     try {
       const lookup = await this.listLookup.lookup([]);
+      if (!this.isCurrentActionSession(session)) return;
       lists = this.orderListsForAction(lookup.lists, lookup.lastListUsed);
       lastListUsed = lookup.lastListUsed;
     } catch {
-      this.toast.presentToast('Could not load your lists.');
+      if (this.isCurrentActionSession(session))
+        this.toast.presentToast('Could not load your lists.');
       return;
     }
 
     if (!lists.length) {
-      await this.createListAndAddHit(hit);
+      await this.createListAndAddHit(hit, session);
       return;
     }
 
     if (lists.length === 1) {
-      this.addRecordToNamedList(lists[0], hit);
+      this.addRecordToNamedList(lists[0], hit, session);
       return;
     }
 
@@ -357,12 +368,16 @@ export class FeaturedCategoryPage {
         ...lists.map(
           (list): ActionSheetButton => ({
             text: this.actionListLabel(list),
-            handler: () => this.addRecordToNamedList(list, hit),
+            handler: () => this.addRecordToNamedList(list, hit, session),
           })
         ),
         { text: 'Close', role: 'cancel' },
       ],
     });
+    if (!this.isCurrentActionSession(session)) {
+      sheet.remove();
+      return;
+    }
     await sheet.present();
   }
 
@@ -373,7 +388,12 @@ export class FeaturedCategoryPage {
     return base;
   }
 
-  private addRecordToNamedList(list: AspenUserList, hit: AspenSearchHit): void {
+  private addRecordToNamedList(
+    list: AspenUserList,
+    hit: AspenSearchHit,
+    session: ActiveProfileSession
+  ): void {
+    if (!this.isCurrentActionSession(session)) return;
     const listId = (list?.id ?? '').toString().trim();
     const recordId = (hit?.key ?? '').toString().trim();
     if (!listId || !recordId) return;
@@ -387,13 +407,14 @@ export class FeaturedCategoryPage {
       return;
     }
 
-    this.setRowBusy(recordId, true);
+    this.rowActions.set(recordId, session);
     this.listsService
       .addTitlesToList(listId, [recordId])
-      .pipe(finalize(() => this.setRowBusy(recordId, false)))
+      .pipe(finalize(() => this.finishRowAction(recordId, session)))
       .subscribe({
         next: (res) => {
-          if (!res?.success) {
+          if (!this.isCurrentActionSession(session)) return;
+          if (res?.success !== true) {
             this.toast.presentToast(res?.message || 'Could not add to list.');
             return;
           }
@@ -402,7 +423,10 @@ export class FeaturedCategoryPage {
           this.listLookup.upsertMembership(recordId, listId, listTitle);
           this.toast.presentToast(res?.message || 'Added to list.');
         },
-        error: () => this.toast.presentToast('Could not add to list.'),
+        error: () => {
+          if (this.isCurrentActionSession(session))
+            this.toast.presentToast('Could not add to list.');
+        },
       });
   }
 
@@ -430,131 +454,154 @@ export class FeaturedCategoryPage {
     }
   }
 
-  private async createListAndAddHit(hit: AspenSearchHit): Promise<void> {
-    const basics = await this.promptListBasics('Create List');
-    if (!basics) return;
+  private async createListAndAddHit(
+    hit: AspenSearchHit,
+    session: ActiveProfileSession
+  ): Promise<void> {
+    const key = hit.key.trim();
+    if (!key || !this.isCurrentActionSession(session)) return;
+    const basics = await this.promptListBasics(session);
+    if (!basics || !this.isCurrentActionSession(session)) return;
+    const isPublic = await this.promptVisibility(session);
+    if (
+      isPublic === null ||
+      !this.isCurrentActionSession(session) ||
+      this.rowActionBusyForKey(key)
+    )
+      return;
 
-    const isPublic = await this.promptVisibility(false);
-    if (isPublic === null) return;
-
-    const key = (hit?.key ?? '').toString().trim();
-    if (this.rowActionBusyForKey(key)) return;
-
-    this.setRowBusy(key, true);
+    this.rowActions.set(key, session);
+    let created: AspenUserList | undefined;
+    const addFailed =
+      'List created, but could not add this title. Please try again.';
     this.listsService
       .createList(basics.title, basics.description, isPublic)
-      .pipe(finalize(() => this.setRowBusy(key, false)))
-      .subscribe({
-        next: (res) => {
-          if (!res?.success || !res?.listId) {
+      .pipe(
+        switchMap((res) => {
+          if (!this.isCurrentActionSession(session)) return EMPTY;
+          if (res?.success !== true || !res.listId) {
             this.toast.presentToast(res?.message || 'Could not create list.');
-            return;
+            return EMPTY;
           }
-
-          const createdList: AspenUserList = {
+          created = {
             id: res.listId,
             title: res.listTitle || basics.title,
             description: basics.description,
             public: isPublic,
             numTitles: 0,
           };
-          this.listLookup.replaceLists([createdList]);
-          this.addRecordToNamedList(createdList, hit);
+          this.listLookup.replaceLists([created]);
+          return this.listsService.addTitlesToList(created.id, [key]);
+        }),
+        finalize(() => this.finishRowAction(key, session))
+      )
+      .subscribe({
+        next: (res) => {
+          if (!this.isCurrentActionSession(session) || !created) return;
+          if (res?.success !== true) {
+            this.toast.presentToast(addFailed);
+            return;
+          }
+          this.listLookup.upsertMembership(
+            key,
+            String(created.id),
+            created.title || basics.title
+          );
+          this.toast.presentToast(res.message || 'Added to list.');
         },
-        error: () => this.toast.presentToast('Could not create list.'),
+        error: () => {
+          if (this.isCurrentActionSession(session))
+            this.toast.presentToast(
+              created ? addFailed : 'Could not create list.'
+            );
+        },
       });
   }
 
   private async promptListBasics(
-    header: string,
-    initialTitle = '',
-    initialDescription = ''
+    session: ActiveProfileSession
   ): Promise<{ title: string; description: string } | null> {
-    return new Promise(async (resolve) => {
-      const alert = await this.alertCtrl.create({
-        header,
-        inputs: [
-          {
-            name: 'title',
-            type: 'text',
-            placeholder: 'List title',
-            value: initialTitle,
+    let basics: { title: string; description: string } | null = null;
+    const alert = await this.alertCtrl.create({
+      header: 'Create List',
+      inputs: [
+        { name: 'title', type: 'text', placeholder: 'List title' },
+        {
+          name: 'description',
+          type: 'textarea',
+          placeholder: 'Description (optional)',
+        },
+      ],
+      buttons: [
+        { text: 'Cancel', role: 'cancel' },
+        {
+          text: 'Continue',
+          handler: (data) => {
+            if (!this.isCurrentActionSession(session)) return true;
+            const title = (data?.title ?? '').toString().trim();
+            if (!title) {
+              this.toast.presentToast('List title is required.');
+              return false;
+            }
+            basics = {
+              title,
+              description: (data?.description ?? '').toString().trim(),
+            };
+            return true;
           },
-          {
-            name: 'description',
-            type: 'textarea',
-            placeholder: 'Description (optional)',
-            value: initialDescription,
-          },
-        ],
-        buttons: [
-          { text: 'Cancel', role: 'cancel', handler: () => resolve(null) },
-          {
-            text: 'Continue',
-            handler: (data) => {
-              const title = (data?.title ?? '').toString().trim();
-              const description = (data?.description ?? '').toString().trim();
-              if (!title) {
-                this.toast.presentToast('List title is required.');
-                return false;
-              }
-              resolve({ title, description });
-              return true;
-            },
-          },
-        ],
-      });
-      await alert.present();
+        },
+      ],
     });
+    if (!this.isCurrentActionSession(session)) {
+      alert.remove();
+      return null;
+    }
+    await alert.present();
+    await alert.onDidDismiss();
+    return basics;
   }
 
   private async promptVisibility(
-    initialPublic: boolean
+    session: ActiveProfileSession
   ): Promise<boolean | null> {
-    return new Promise(async (resolve) => {
-      const alert = await this.alertCtrl.create({
-        header: 'List Visibility',
-        message: 'Choose whether this list is private or public.',
-        inputs: [
-          {
-            type: 'radio',
-            label: 'Private',
-            value: 'private',
-            checked: !initialPublic,
+    let isPublic: boolean | null = null;
+    const alert = await this.alertCtrl.create({
+      header: 'List Visibility',
+      message: 'Choose whether this list is private or public.',
+      inputs: [
+        { type: 'radio', label: 'Private', value: 'private', checked: true },
+        { type: 'radio', label: 'Public', value: 'public' },
+      ],
+      buttons: [
+        { text: 'Cancel', role: 'cancel' },
+        {
+          text: 'Save',
+          handler: (value) => {
+            isPublic = value === 'public';
           },
-          {
-            type: 'radio',
-            label: 'Public',
-            value: 'public',
-            checked: initialPublic,
-          },
-        ],
-        buttons: [
-          { text: 'Cancel', role: 'cancel', handler: () => resolve(null) },
-          {
-            text: 'Save',
-            handler: (value) => {
-              resolve((value ?? 'private').toString() === 'public');
-              return true;
-            },
-          },
-        ],
-      });
-      await alert.present();
+        },
+      ],
     });
+    if (!this.isCurrentActionSession(session)) {
+      alert.remove();
+      return null;
+    }
+    await alert.present();
+    await alert.onDidDismiss();
+    return isPublic;
   }
 
   private async placeHoldFromHit(
     hit: AspenSearchHit,
-    precomputedTargets?: HoldTargetOption[]
+    session: ActiveProfileSession
   ): Promise<void> {
-    const loggedIn = await this.ensureLoggedInForHoldAction();
-    if (!loggedIn) return;
-    const groupedKey = (hit?.key ?? '').toString().trim();
-    if (this.rowActionBusyForKey(groupedKey)) return;
-
-    const holdTargets =
-      precomputedTargets ?? (await this.holdTargetsWithStatusForHit(hit));
+    if (
+      !this.isCurrentActionSession(session) ||
+      this.rowActionBusyForKey(hit.key)
+    )
+      return;
+    const holdTargets = await this.holdTargetsWithStatusForHit(hit);
+    if (!this.isCurrentActionSession(session)) return;
     const availableTargets = holdTargets.filter((x) => !x.isOnHold);
 
     if (!availableTargets.length) {
@@ -564,84 +611,60 @@ export class FeaturedCategoryPage {
 
     let selectedTarget = availableTargets[0];
     if (holdTargets.length > 1) {
-      const picked = await this.pickHoldTarget(holdTargets);
-      if (!picked) return;
+      const picked = await this.pickHoldTarget(holdTargets, session);
+      if (!picked || !this.isCurrentActionSession(session)) return;
       selectedTarget = picked;
     }
 
     const defaultPickup = await this.holdSupport.defaultPickupBranchCode();
-    if (defaultPickup) {
+    if (!this.isCurrentActionSession(session)) return;
+    const submit = (pickup: string) =>
       this.placeHoldNow(
         hit,
         selectedTarget.recordId,
-        defaultPickup,
+        pickup,
+        session,
         selectedTarget.formatLabel || selectedTarget.label
       );
+    if (defaultPickup) {
+      submit(defaultPickup);
       return;
     }
-
     const buttons: ActionSheetButton[] = this.globals.pickupLocations.map(
-      (loc) => ({
-        text: loc.name,
-        handler: () =>
-          this.placeHoldNow(
-            hit,
-            selectedTarget.recordId,
-            loc.code,
-            selectedTarget.formatLabel || selectedTarget.label
-          ),
-      })
+      (loc) => ({ text: loc.name, handler: () => submit(loc.code) })
     );
     buttons.push({ text: 'Close', role: 'cancel' });
-
     const sheet = await this.actionSheetController.create({
       header: 'Pick up where?',
       buttons,
     });
+    if (!this.isCurrentActionSession(session)) {
+      sheet.remove();
+      return;
+    }
     await sheet.present();
-  }
-
-  private async ensureLoggedInForHoldAction(): Promise<boolean> {
-    const snap = this.auth.snapshot();
-    if (snap?.isLoggedIn && snap?.activeAccountId && snap?.activeAccountMeta)
-      return true;
-
-    const priorModalState = this.globals.modal_open;
-    const modal = await this.modalCtrl.create({
-      component: SwitchUserModalComponent,
-    });
-    this.globals.modal_open = true;
-    await modal.present();
-    await modal.onDidDismiss();
-    this.globals.modal_open = priorModalState || this.globals.modal_open;
-
-    const next = this.auth.snapshot();
-    return !!(
-      next?.isLoggedIn &&
-      next?.activeAccountId &&
-      next?.activeAccountMeta
-    );
   }
 
   private placeHoldNow(
     hit: AspenSearchHit,
     recordId: string,
     pickupBranch: string,
+    session: ActiveProfileSession,
     selectedFormatLabel?: string
   ): void {
-    const accountId = this.auth.snapshot().activeAccountId;
+    if (!this.isCurrentActionSession(session)) return;
     const key = (hit?.key ?? '').toString().trim();
     if (!key) return;
     if (this.rowActionBusyForKey(key)) return;
 
-    this.setRowBusy(key, true);
+    this.rowActions.set(key, session);
     this.holds
       .placeHold(recordId, pickupBranch, null)
-      .pipe(finalize(() => this.setRowBusy(key, false)))
+      .pipe(finalize(() => this.finishRowAction(key, session)))
       .subscribe({
         next: (res) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          if (!res?.success) {
+          if (!this.isCurrentActionSession(session)) return;
+          if (res?.success !== true) {
             this.toast.presentToast(res?.message || 'Could not place hold.');
             return;
           }
@@ -676,7 +699,7 @@ export class FeaturedCategoryPage {
           );
         },
         error: () => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.isCurrentActionSession(session)) return;
           this.toast.presentToast('Could not place hold.');
         },
       });
@@ -697,45 +720,50 @@ export class FeaturedCategoryPage {
   }
 
   private async pickHoldTarget(
-    options: HoldTargetOption[]
+    options: HoldTargetOption[],
+    session: ActiveProfileSession
   ): Promise<HoldTargetOption | null> {
-    return new Promise(async (resolve) => {
-      const sorted = [...options].sort((a, b) => {
-        const aHeld = !!a.isOnHold;
-        const bHeld = !!b.isOnHold;
-        if (aHeld !== bHeld) return aHeld ? -1 : 1;
-        return (a.label || '').localeCompare(b.label || '', undefined, {
-          sensitivity: 'base',
-        });
+    let selected: HoldTargetOption | null = null;
+    const sorted = [...options].sort((a, b) => {
+      const aHeld = !!a.isOnHold;
+      const bHeld = !!b.isOnHold;
+      if (aHeld !== bHeld) return aHeld ? -1 : 1;
+      return (a.label || '').localeCompare(b.label || '', undefined, {
+        sensitivity: 'base',
       });
-      const sheet = await this.actionSheetController.create({
-        header: 'Place hold on which format?',
-        buttons: [
-          ...sorted.map((opt): ActionSheetButton => {
-            if (opt.isOnHold) {
-              return {
-                text: `${opt.formatLabel || opt.label} On hold`,
-                cssClass: 'action-sheet-disabled-option',
-                handler: () => false,
-              };
-            }
-            return {
-              text: opt.label,
-              handler: () => resolve(opt),
-            };
-          }),
-          {
-            text: 'Close',
-            role: 'cancel',
-            handler: () => resolve(null),
-          },
-        ],
-      });
-
-      await sheet.present();
-      await sheet.onDidDismiss();
-      resolve(null);
     });
+    const sheet = await this.actionSheetController.create({
+      header: 'Place hold on which format?',
+      buttons: [
+        ...sorted.map((opt): ActionSheetButton => {
+          if (opt.isOnHold) {
+            return {
+              text: `${opt.formatLabel || opt.label} On hold`,
+              cssClass: 'action-sheet-disabled-option',
+              handler: () => false,
+            };
+          }
+          return {
+            text: opt.label,
+            handler: () => {
+              selected = opt;
+            },
+          };
+        }),
+        {
+          text: 'Close',
+          role: 'cancel',
+        },
+      ],
+    });
+
+    if (!this.isCurrentActionSession(session)) {
+      sheet.remove();
+      return null;
+    }
+    await sheet.present();
+    await sheet.onDidDismiss();
+    return selected;
   }
 
   private async hasCachedHoldForGroupedWork(
@@ -744,17 +772,17 @@ export class FeaturedCategoryPage {
     return this.holdSupport.hasCachedHoldForGroupedKey(hit.key);
   }
 
-  private setRowBusy(recordKey: string, busy: boolean): void {
-    const key = (recordKey ?? '').toString().trim();
-    if (!key) return;
-    this.actionBusyByKey = {
-      ...this.actionBusyByKey,
-      [key]: busy,
-    };
+  private isCurrentActionSession(session?: ActiveProfileSession): boolean {
+    return (
+      !this.destroyed && !!session && this.auth.isActiveProfileSession(session)
+    );
   }
 
-  private rowActionBusyForKey(recordKey: string): boolean {
-    const key = (recordKey ?? '').toString().trim();
-    return !!(key && this.actionBusyByKey[key]);
+  private finishRowAction(key: string, session: ActiveProfileSession) {
+    if (this.rowActions.get(key) === session) this.rowActions.delete(key);
+  }
+
+  private rowActionBusyForKey(key: string): boolean {
+    return this.isCurrentActionSession(this.rowActions.get(key.trim()));
   }
 }

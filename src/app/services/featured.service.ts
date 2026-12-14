@@ -1,7 +1,9 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
 import {
+  EMPTY,
   Observable,
+  defer,
   concat,
   filter,
   from,
@@ -12,7 +14,7 @@ import {
 } from 'rxjs';
 
 import { Globals } from '../globals';
-import { AuthService } from './auth.service';
+import { AuthService, type ActiveProfileSession } from './auth.service';
 import { AccountStoreService } from './account-store.service';
 import { AppCacheService } from './app-cache.service';
 import { DiscoveryUrlService } from './discovery-url.service';
@@ -59,7 +61,8 @@ export class FeaturedService {
   private discoveryUrls = inject(DiscoveryUrlService);
 
   fetchBrowseCategories(maxCategories = 18): Observable<FeaturedCategory[]> {
-    const accountKey = this.activeAccountCacheKey();
+    const session = this.auth.captureActiveProfileSession();
+    const accountKey = session?.accountId ?? 'none';
     const cacheKey = `featured:categories:${accountKey}:${Math.max(
       1,
       Number(maxCategories) || 18
@@ -70,19 +73,19 @@ export class FeaturedService {
     );
 
     const maxCat = String(Math.max(1, Number(maxCategories) || 18));
-    const network$ = this.callSearchApi('getBrowseCategories', {
+    const network$ = this.callSearchApi(session, 'getBrowseCategories', {
       maxCategories: maxCat,
     }).pipe(
       switchMap((r) => {
         if (!this.isInvalidMethodResponse(r)) return of(r);
-        return this.callSearchApi('getAppActiveBrowseCategories', {
+        return this.callSearchApi(session, 'getAppActiveBrowseCategories', {
           maxCategories: maxCat,
           LiDARequest: 'true',
         });
       }),
       switchMap((r) => {
         if (!this.isInvalidMethodResponse(r)) return of(r);
-        return this.callSearchApi('getBrowseCategoryListForUser');
+        return this.callSearchApi(session, 'getBrowseCategoryListForUser');
       }),
       map((r) => this.normalizeBrowseCategories(r)),
       tap((categories) => {
@@ -90,7 +93,9 @@ export class FeaturedService {
       })
     );
 
-    return concat(cached$, network$);
+    return concat(cached$, network$).pipe(
+      filter(() => this.isCurrentSession(session))
+    );
   }
 
   fetchBrowseCategoryPage(
@@ -101,19 +106,24 @@ export class FeaturedService {
     const id = (textId ?? '').toString().trim();
     const p = Math.max(1, Number(page) || 1);
     const limit = Math.max(1, Number(pageSize) || 24);
-    const accountKey = this.activeAccountCacheKey();
+    const session = this.auth.captureActiveProfileSession();
+    const accountKey = session?.accountId ?? 'none';
     const cacheKey = `featured:category:${accountKey}:${id}:${p}:${limit}`;
 
     const cached$ = from(this.cache.read<FeaturedCategoryPage>(cacheKey)).pipe(
       filter((v): v is FeaturedCategoryPage => !!v && Array.isArray(v.items))
     );
 
-    const network$ = this.callSearchApi('getAppBrowseCategoryResults', {
-      id,
-      page: String(p),
-      limit: String(limit),
-      pageSize: String(limit),
-    }).pipe(
+    const network$ = this.callSearchApi(
+      session,
+      'getAppBrowseCategoryResults',
+      {
+        id,
+        page: String(p),
+        limit: String(limit),
+        pageSize: String(limit),
+      }
+    ).pipe(
       map((r) => this.normalizeBrowseCategoryPage(id, p, limit, r)),
       tap((categoryPage) => {
         if (categoryPage?.success)
@@ -121,7 +131,9 @@ export class FeaturedService {
       })
     );
 
-    return concat(cached$, network$);
+    return concat(cached$, network$).pipe(
+      filter(() => this.isCurrentSession(session))
+    );
   }
 
   private normalizeBrowseCategories(input: any): FeaturedCategory[] {
@@ -254,12 +266,14 @@ export class FeaturedService {
     return s;
   }
 
-  private activeAccountCacheKey(): string {
-    const snap = this.auth.snapshot();
-    return (snap?.activeAccountId ?? 'none').toString().trim() || 'none';
+  private isCurrentSession(session: ActiveProfileSession | null): boolean {
+    return session
+      ? this.auth.isActiveProfileSession(session)
+      : !this.auth.captureActiveProfileSession();
   }
 
   private callSearchApi(
+    session: ActiveProfileSession | null,
     method: string,
     extraParams?: Record<string, string>
   ): Observable<any> {
@@ -276,8 +290,9 @@ export class FeaturedService {
     );
 
     const request$ = shouldSendCreds
-      ? from(this.accounts.getPassword(snap.activeAccountId!)).pipe(
+      ? defer(() => this.accounts.getPassword(snap.activeAccountId!)).pipe(
           switchMap((password) => {
+            if (!this.isCurrentSession(session)) return EMPTY;
             if (!password) {
               return this.http.post<any>(
                 `${this.globals.aspen_api_base}/SearchAPI`,
@@ -304,7 +319,12 @@ export class FeaturedService {
           { params }
         );
 
-    return request$.pipe(map((raw) => raw?.result ?? raw));
+    return defer(() =>
+      this.isCurrentSession(session) ? request$ : EMPTY
+    ).pipe(
+      filter(() => this.isCurrentSession(session)),
+      map((raw) => raw?.result ?? raw)
+    );
   }
 
   private isInvalidMethodResponse(input: any): boolean {

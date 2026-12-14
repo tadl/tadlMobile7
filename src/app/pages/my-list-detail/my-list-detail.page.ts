@@ -23,6 +23,7 @@ import { ToastService } from '../../services/toast.service';
 import {
   ListsService,
   type AspenListTitle,
+  type AspenListTitlesResult,
 } from '../../services/lists.service';
 import { ItemDetailComponent } from '../../components/item-detail/item-detail.component';
 import { AspenSearchHit } from '../../services/search.service';
@@ -75,6 +76,7 @@ export class MyListDetailPage implements OnInit, OnDestroy {
   listTitle = 'List';
   listDescription = '';
   titles: AspenListTitle[] = [];
+  private titlePages: AspenListTitle[][] = [];
   page = 1;
   pageSize = 20;
   totalPages = 1;
@@ -107,6 +109,7 @@ export class MyListDetailPage implements OnInit, OnDestroy {
     if (this.listId !== listId) {
       this.cancelReadRequests();
       this.titles = [];
+      this.titlePages = [];
       this.listTitle = 'List';
       this.listDescription = '';
       this.canEditList = false;
@@ -163,6 +166,7 @@ export class MyListDetailPage implements OnInit, OnDestroy {
       this.removingRecordId = '';
       this.cancelReadRequests();
       this.titles = [];
+      this.titlePages = [];
       this.canEditList = false;
       this.actionRecordId = '';
       this.listTitle = 'List';
@@ -178,10 +182,7 @@ export class MyListDetailPage implements OnInit, OnDestroy {
   refresh(ev?: any) {
     const accountId = this.prepareAccount();
     const listId = this.listId;
-    if (this.loading || this.loadingMore) {
-      ev?.target?.complete?.();
-      return;
-    }
+    this.cancelReadRequests();
     if (!this.listId) {
       this.toast.presentToast('Invalid list id.');
       ev?.target?.complete?.();
@@ -209,24 +210,14 @@ export class MyListDetailPage implements OnInit, OnDestroy {
             return;
           if (!res?.success) {
             this.titles = [];
+            this.titlePages = [];
             this.toast.presentToast(
               res?.message || 'Could not load this list.'
             );
             return;
           }
 
-          this.listTitle =
-            (res?.listTitle ?? '').toString().trim() || this.listTitle;
-          this.listDescription = (res?.listDescription ?? '').toString().trim();
-          this.titles = Array.isArray(res?.titles) ? res.titles : [];
-          this.listLookup.observeListPage(
-            this.listId,
-            this.listTitle,
-            this.titles
-          );
-          this.page = Number(res?.page_current ?? 1) || 1;
-          this.totalPages = Number(res?.page_total ?? 1) || 1;
-          this.infiniteDisabled = !(this.page < this.totalPages);
+          this.applyPage(1, res);
         },
         error: () => {
           if (
@@ -235,6 +226,7 @@ export class MyListDetailPage implements OnInit, OnDestroy {
           )
             return;
           this.titles = [];
+          this.titlePages = [];
           this.infiniteDisabled = true;
           this.toast.presentToast('Could not load this list.');
         },
@@ -283,29 +275,7 @@ export class MyListDetailPage implements OnInit, OnDestroy {
             return;
           }
 
-          const nextTitles = Array.isArray(res?.titles) ? res.titles : [];
-          if (nextTitles.length) {
-            const seen = new Set(
-              this.titles.map((x) => this.recordIdForEntry(x))
-            );
-            const deduped = nextTitles.filter((x) => {
-              const id = this.recordIdForEntry(x);
-              if (!id || seen.has(id)) return false;
-              seen.add(id);
-              return true;
-            });
-            this.titles = [...this.titles, ...deduped];
-            this.listLookup.observeListPage(
-              this.listId,
-              this.listTitle,
-              deduped
-            );
-          }
-
-          this.page = Number(res?.page_current ?? nextPage) || nextPage;
-          this.totalPages =
-            Number(res?.page_total ?? this.totalPages) || this.totalPages;
-          this.infiniteDisabled = !(this.page < this.totalPages);
+          this.applyPage(nextPage, res);
         },
         error: () => {
           if (
@@ -316,6 +286,25 @@ export class MyListDetailPage implements OnInit, OnDestroy {
           this.toast.presentToast('Could not load more list titles.');
         },
       });
+  }
+
+  private applyPage(requested: number, res: AspenListTitlesResult) {
+    const previous = this.titles;
+    if (requested === 1) this.titlePages = [];
+    this.titlePages[requested - 1] = res.titles;
+    this.page = requested;
+    this.totalPages = Math.max(1, Number(res.page_total ?? this.totalPages) || 1);
+    this.infiniteDisabled = requested >= this.totalPages;
+    this.listTitle = res.listTitle?.trim() || this.listTitle;
+    this.listDescription = res.listDescription?.trim() ?? this.listDescription;
+
+    const rows = new Map<string, AspenListTitle>();
+    for (const title of this.titlePages.flat()) {
+      const id = this.recordIdForEntry(title);
+      if (id) rows.set(id, title);
+    }
+    this.titles = Array.from(rows.values());
+    this.listLookup.observeListPage(this.listId, this.listTitle, this.titles, previous, this.infiniteDisabled);
   }
 
   titleText(t: AspenListTitle): string {
@@ -751,6 +740,9 @@ export class MyListDetailPage implements OnInit, OnDestroy {
             return;
           }
 
+          this.titlePages = this.titlePages.map(rows =>
+            rows.filter(row => this.recordIdForEntry(row) !== recordId)
+          );
           this.titles = this.titles.filter(
             (x) => this.recordIdForEntry(x) !== recordId
           );

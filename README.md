@@ -5,9 +5,9 @@ TADL Mobile is the Traverse Area District Library catalog and account app. It is
 ## Supported toolchain
 
 - Node.js 24.22.3 LTS (see `.node-version`)
-- Angular 22.2
-- Ionic 9.0
-- Capacitor 8.6
+- Angular 22.3
+- Ionic 9.1
+- Capacitor 8.7
 - TypeScript 6.0
 
 Angular 22 requires TypeScript 6.0 and a supported Node.js release; Ionic 9
@@ -15,25 +15,21 @@ supports Angular 18–22. The matching Angular ESLint 22 and typescript-eslint 8
 packages support TypeScript 6.0. See the [Angular compatibility table](https://angular.dev/reference/versions)
 and [Ionic Angular support policy](https://ionicframework.com/docs/angular/overview).
 
-TypeScript stays on 6.0 because Angular 22 requires `<6.1`; the newer TypeScript
-7 release is outside that range. ESLint stays on the latest 9.x release because
-`eslint-plugin-import` 2.32 supports ESLint through 9. Other direct dependencies
-use current compatible releases, with exact resolutions recorded in
-`package-lock.json`. Use `npm ci` to reproduce that dependency tree.
+The toolchain uses TypeScript 6.0 within Angular 22's supported range.
+ESLint 10 runs the existing rules without the unused `eslint-plugin-import`
+package. Exact resolutions are recorded in `package-lock.json`. Use `npm ci` to reproduce that dependency tree.
 
 Jasmine stays on the latest 6.x release with matching types because
 [Jasmine 7 does not support Karma or Zone.js](https://jasmine.github.io/upgrade-guides/7.0#if-you-use-karma-or-zonejs).
 The existing Zone/fakeAsync tests remain enabled. `eslint.config.mjs` preserves
 the project's Angular and template rule policy, including inline templates.
 
-As of November 17, 2026, `npm audit --omit=dev` reports no vulnerabilities.
-The full audit reports 26 high-severity dependency entries stemming from one
-[picomatch advisory](https://github.com/advisories/GHSA-fc5q-39xc-vjpf)
-in the build, lint, and test toolchain. The advisory covers all published
-picomatch versions through the current 4.0.7 release; no patched version is
-available. These packages are development dependencies. Recheck for an upstream
-fix before the next release; do not apply the audit's suggested Angular/tooling
-downgrades or disable audit reporting.
+On December 14, 2026, `npm audit --omit=dev` reported zero findings. The
+full audit reported ten moderate dependency entries, including parents,
+from [glob](https://github.com/advisories/GHSA-c6wh-w8c3-cv3g) under Karma
+and [css-what](https://github.com/advisories/GHSA-4x64-245j-54h4) under
+Capacitor Assets. Recheck both toolchains before release and avoid forced
+framework downgrades or untested major-version overrides.
 
 The secure-storage 0.14 update keeps the current storage namespace and changes
 handling of undecryptable Android backup values. Before the next native release,
@@ -94,7 +90,8 @@ Pickup preferences and hold pickers update from the same runtime registry.
 Disabled locations remain available for displaying existing holds/preferences,
 but cannot be chosen for new pickups. Search location remains an Aspen search
 filter; the app does not expose the helper's default search-location preference.
-Saving pickup preferences preserves the existing search preference value.
+Changing pickup sends only the new Evergreen location ID and a pickup change flag.
+The server preserves history and the search default.
 
 Deploy the proxy first; released apps keep their existing API behavior. Then
 build/test these clients against the public configuration endpoint. Subsequent
@@ -115,11 +112,17 @@ npm run prep:both -- --version 7.2.0
 
 Pass `--recreate` to rebuild a platform directory, `--skip-build` to reuse an existing web build, or `--skip-assets` to leave native assets untouched.
 
+Clean preparation stages the replacement outside Git and restores the original
+platform directories if setup, sync or asset generation fails. Keep a separate
+backup of local signing files. If restoration fails, the script reports the
+recovery directory and leaves it intact.
+
 Android signing remains local. Use `android/signing.properties` or the documented `TADL_ANDROID_*` environment variables; never commit credentials or keystores.
 
 ## Security notes
 
 - Account credentials use the native secure-storage plugin where available.
-- Authentication and patron preferences use the existing TADL helper API.
+- The app uses POST bodies for preferences and list edits. Tokens and preference forms stay in memory. Offline cards and account counts use a limited profile cache. Android excludes app data from backup and transfer.
+- Deploy TADLHelper first, then TADLAspen, before testing this app. See the [TADL acceptance checklist](docs/mobile-audit-acceptance.md).
 - CMS HTML is sanitized before display.
 - `npm audit --omit=dev` should remain clean. Remaining audit advisories, if any, are confined to build and asset-generation tools and must not be force-fixed across framework major versions.

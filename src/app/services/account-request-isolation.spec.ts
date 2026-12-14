@@ -73,7 +73,11 @@ for (const kind of ['lists', 'fines'] as const) {
               aspen_discovery_base: 'https://catalog.example.org',
             },
           },
-          { provide: AuthService, useValue: { snapshot: () => active } },
+          { provide: AuthService, useValue: {
+            snapshot: () => active,
+            captureActiveProfileSession: () => ({ accountId: active.activeAccountId, revision: 1 }),
+            isActiveProfileSession: (session: {accountId: string}) => session.accountId === active.activeAccountId,
+          } },
           {
             provide: AccountStoreService,
             useValue: {
@@ -121,7 +125,7 @@ for (const kind of ['lists', 'fines'] as const) {
 
       requestA.flush(payload('Example account A'));
       flushMicrotasks();
-      expect(first).toEqual([expected('Example account A')]);
+      expect(first).toEqual(kind === 'lists' ? [] : [expected('Example account A')]);
       expect(second).toEqual([]);
 
       // Completion of A must not remove B's in-flight request.
@@ -136,7 +140,7 @@ for (const kind of ['lists', 'fines'] as const) {
         expected('Example account B'),
       ]);
       if (kind === 'lists') {
-        expect(cache.write).toHaveBeenCalledWith(
+        expect(cache.write).not.toHaveBeenCalledWith(
           'lists:user:account-a',
           expected('Example account A')
         );

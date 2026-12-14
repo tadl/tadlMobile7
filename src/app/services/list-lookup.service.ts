@@ -37,12 +37,19 @@ export class ListLookupService {
     recordIds: string[],
     options?: { refresh?: boolean }
   ): Promise<ListLookupResult> {
-    const accountId = this.currentAccountId();
-    if (!accountId) throw new Error('not_logged_in');
-
-    await this.ensureListsLoaded(accountId, options?.refresh === true);
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) throw new Error('not_logged_in');
+    const state = this.ensureState(session.accountId);
+    if (!state.listsLoaded || options?.refresh) {
+      const lists = await lastValueFrom(this.listsService.fetchUserLists());
+      if (!this.auth.isActiveProfileSession(session) || this.stateByAccountId.get(session.accountId) !== state) {
+        throw new Error('account_changed');
+      }
+      state.lists = lists.slice();
+      state.listsLoaded = true;
+    }
     return this.filteredResult(
-      this.ensureState(accountId),
+      state,
       this.normalizeRecordIds(recordIds)
     );
   }
@@ -76,7 +83,8 @@ export class ListLookupService {
     const cached = await this.cache.read<AspenUserList[]>(
       `lists:user:${accountId}`
     );
-    if (!Array.isArray(cached)) return null;
+    if (!Array.isArray(cached) || this.currentAccountId() !== accountId ||
+      this.stateByAccountId.get(accountId) !== state) return null;
 
     state.lists = cached.slice();
     state.listsLoaded = true;
@@ -93,12 +101,24 @@ export class ListLookupService {
   observeListPage(
     listId: string,
     listTitle: string,
-    titles: AspenListTitle[]
+    titles: AspenListTitle[],
+    previous: AspenListTitle[] = [],
+    complete = false
   ): void {
     const state = this.activeState();
     const normalizedListId = (listId ?? '').toString().trim();
     const normalizedTitle = (listTitle ?? '').toString().trim() || 'List';
     if (!state || !normalizedListId) return;
+
+    // Evict entries superseded by a refreshed page. Once all pages have
+    // arrived the complete set also supersedes prior visits to this list.
+    const replaced = complete ? Object.keys(state.membershipsByRecordId) :
+      previous.map(row => this.normalizeRecordId(row.id || row.shortId || ''));
+    for (const recordId of replaced) {
+      const entries = state.membershipsByRecordId[recordId];
+      if (!entries) continue;
+      state.membershipsByRecordId[recordId] = entries.filter(entry => entry.listId !== normalizedListId);
+    }
 
     for (const title of titles ?? []) {
       const recordId = this.normalizeRecordId(
@@ -219,18 +239,6 @@ export class ListLookupService {
     };
     this.stateByAccountId.set(accountId, created);
     return created;
-  }
-
-  private async ensureListsLoaded(
-    accountId: string,
-    refresh: boolean
-  ): Promise<void> {
-    const state = this.ensureState(accountId);
-    if (state.listsLoaded && !refresh) return;
-
-    const lists = await lastValueFrom(this.listsService.fetchUserLists());
-    state.lists = (lists ?? []).slice();
-    state.listsLoaded = true;
   }
 
   private filteredResult(

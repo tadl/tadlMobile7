@@ -110,6 +110,35 @@ describe('Account view isolation', () => {
     expect(page.loading).toBeFalse();
   });
 
+  it('replaces cached pages, including empty pages, and cancels an obsolete load on refresh', () => {
+    const first = new Subject<AspenListTitlesResult>();
+    const more = new Subject<AspenListTitlesResult>();
+    const next = new Subject<AspenListTitlesResult>();
+    const refresh = new Subject<AspenListTitlesResult>();
+    lists.fetchListTitles.and.returnValues(first, more, next, refresh);
+    const page = TestBed.runInInjectionContext(() => new MyListDetailPage());
+    page.listId = '301';
+    page.refresh();
+    first.next({ success: true, page_total: 3, titles: [{ id: 'one' }] });
+    first.complete();
+    const event = { target: { complete: jasmine.createSpy() } };
+    page.loadMore(event);
+    more.next({ success: true, titles: [{ id: 'two', title: 'Old' }, { id: 'removed' }] });
+    more.next({ success: true, titles: [{ id: 'two', title: 'New' }] });
+    more.complete();
+    expect(page.titles).toEqual([{ id: 'one' }, { id: 'two', title: 'New' }]);
+    page.loadMore(event);
+    next.next({ success: true, titles: [{ id: 'three' }] });
+    next.next({ success: true, titles: [] });
+    expect(page.titles.map(row => row.id)).toEqual(['one', 'two']);
+    page.refresh();
+    expect(next.observed).toBeFalse();
+    refresh.next({ success: true, titles: [{ id: 'final' }] });
+    refresh.complete();
+    expect(page.titles).toEqual([{ id: 'final' }]);
+    expect(event.target.complete).toHaveBeenCalledTimes(2);
+  });
+
   it('does not grant list ownership or append titles from a previous account', fakeAsync(() => {
     const firstLists = new Subject<AspenUserList[]>();
     const secondLists = new Subject<AspenUserList[]>();

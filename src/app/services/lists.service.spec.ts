@@ -53,6 +53,8 @@ describe('ListsService first login and refresh', () => {
         {
           provide: AuthService,
           useValue: {
+            captureActiveProfileSession: () => ({ accountId: 'synthetic-account', revision: 1 }),
+            isActiveProfileSession: () => true,
             snapshot: () => ({
               isLoggedIn: true,
               activeAccountId: 'synthetic-account',
@@ -85,6 +87,19 @@ describe('ListsService first login and refresh', () => {
   });
 
   afterEach(() => http.verify());
+
+  it('keeps private list fields out of URLs and rejects non-boolean success', fakeAsync(() => {
+    let saved: boolean | undefined;
+    service.createList('Synthetic & title', 'Private note').subscribe(result => saved = result.success);
+    flushMicrotasks();
+    const req = http.expectOne('https://api.example.org/API/ListAPI?method=createList');
+    const body = new URLSearchParams(req.request.body);
+    expect(body.get('title')).toBe('Synthetic & title');
+    expect(body.get('description')).toBe('Private note');
+    expect(body.get('public')).toBe('0');
+    req.flush({ result: { success: 'false' } });
+    expect(saved).toBeFalse();
+  }));
 
   for (const wrapped of [false, true]) {
     const envelope = wrapped ? 'wrapped' : 'unwrapped';

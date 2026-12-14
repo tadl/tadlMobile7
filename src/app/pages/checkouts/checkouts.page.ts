@@ -6,6 +6,7 @@ import {
   ActionSheetController,
 } from '@ionic/angular/lazy';
 import {
+  EMPTY,
   catchError,
   concatMap,
   finalize,
@@ -21,9 +22,13 @@ import {
 
 import { Globals } from '../../globals';
 import { ToastService } from '../../services/toast.service';
-import { AuthService } from '../../services/auth.service';
+import {
+  AuthService,
+  type ActiveProfileSession,
+} from '../../services/auth.service';
 import {
   CheckoutsService,
+  checkoutKey,
   type AspenCheckout,
 } from '../../services/checkouts.service';
 import { ItemDetailComponent } from '../../components/item-detail/item-detail.component';
@@ -48,7 +53,7 @@ export class CheckoutsPage {
   private actionSheetCtrl = inject(ActionSheetController);
   private formatFamily = inject(FormatFamilyService);
   private refreshSubscription?: Subscription;
-  private displayedAccountId: string | null = null;
+  private displayedSession: ActiveProfileSession | null = null;
 
   private static readonly BULK_ACTION_DELAY_MS = 450;
   loading = false;
@@ -69,11 +74,13 @@ export class CheckoutsPage {
 
   refresh(ev?: any) {
     const snap = this.auth.snapshot();
-    if (this.displayedAccountId !== snap.activeAccountId) {
+    const session = this.auth.captureActiveProfileSession();
+    if (!this.auth.isActiveProfileSession(this.displayedSession)) {
       this.refreshSubscription?.unsubscribe();
-      this.displayedAccountId = snap.activeAccountId;
+      this.displayedSession = session;
+      this.renewAllBusy = false;
       this.ilsCheckouts = [];
-      this.renewingKeys.clear();
+      this.renewingKeys = new Set();
     }
     if (this.loading) {
       ev?.target?.complete?.();
@@ -101,14 +108,12 @@ export class CheckoutsPage {
       )
       .subscribe({
         next: (list) => {
-          if (this.auth.snapshot().activeAccountId !== snap.activeAccountId)
-            return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           this.ilsCheckouts = this.sortCheckouts((list ?? []).slice());
           this.syncProfileCheckoutCount(this.ilsCheckouts.length);
         },
         error: () => {
-          if (this.auth.snapshot().activeAccountId !== snap.activeAccountId)
-            return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           this.toast.presentToast('Could not refresh checkouts.');
         },
       });
@@ -201,29 +206,52 @@ export class CheckoutsPage {
   }
 
   isRenewing(c: AspenCheckout): boolean {
-    return this.renewingKeys.has(this.checkoutKey(c));
+    return this.renewingKeys.has(checkoutKey(c));
+  }
+
+  private renewableKeys(): Set<string> {
+    return new Set(
+      this.filteredIlsCheckouts
+        .filter((checkout) => this.checkoutCanRenew(checkout))
+        .map(checkoutKey)
+        .filter(Boolean)
+    );
   }
 
   get renewableCount(): number {
-    return (this.filteredIlsCheckouts ?? []).filter((c) =>
-      this.checkoutCanRenew(c)
-    ).length;
+    return this.renewableKeys().size;
   }
 
   get hasRenewableCheckouts(): boolean {
     return this.renewableCount > 0;
   }
 
+  private actionSession(): ActiveProfileSession | null {
+    if (
+      this.displayedSession &&
+      !this.auth.isActiveProfileSession(this.displayedSession)
+    ) {
+      this.refresh();
+      return null;
+    }
+    return this.auth.captureActiveProfileSession();
+  }
+
   async openBulkActions(ev?: Event) {
     ev?.stopPropagation();
     ev?.preventDefault();
 
+    const session = this.actionSession();
+    if (!session) return;
     const buttons: any[] = [];
 
     if (this.hasRenewableCheckouts) {
       buttons.push({
         text: 'Renew all',
-        handler: () => this.confirmRenewAll(),
+        handler: () => {
+          if (this.auth.isActiveProfileSession(session))
+            void this.confirmRenewAll();
+        },
       });
     }
 
@@ -266,6 +294,8 @@ export class CheckoutsPage {
       return;
     }
 
+    const session = this.actionSession();
+    if (!session) return;
     const canRenew = this.checkoutCanRenew(c);
     const sheet = await this.actionSheetCtrl.create({
       header: this.checkoutTitle(c),
@@ -275,13 +305,19 @@ export class CheckoutsPage {
           ? [
               {
                 text: 'Renew',
-                handler: () => this.renewSingle(c),
+                handler: () => {
+                  if (this.auth.isActiveProfileSession(session))
+                    this.renewSingle(c);
+                },
               },
             ]
           : []),
         {
           text: 'View details',
-          handler: () => this.openCheckout(c),
+          handler: () => {
+            if (this.auth.isActiveProfileSession(session))
+              void this.openCheckout(c);
+          },
         },
         {
           text: 'Close',
@@ -294,8 +330,10 @@ export class CheckoutsPage {
   }
 
   async confirmRenewAll() {
-    if (this.renewAllBusy) return;
-    const count = this.renewableCount;
+    const session = this.actionSession();
+    if (!session || this.renewAllBusy || this.renewingKeys.size) return;
+    const keys = this.renewableKeys();
+    const count = keys.size;
     if (count <= 0) {
       this.toast.presentToast('No renewable checkouts right now.');
       return;
@@ -309,7 +347,7 @@ export class CheckoutsPage {
       buttons: [
         {
           text: 'Renew all',
-          handler: () => this.renewAll(),
+          handler: () => this.renewAll(keys, session),
         },
         { text: 'Close', role: 'cancel' },
       ],
@@ -317,19 +355,27 @@ export class CheckoutsPage {
     await sheet.present();
   }
 
-  private renewSingle(c: AspenCheckout) {
-    const accountId = this.auth.snapshot().activeAccountId;
-    if (!this.checkoutCanRenew(c) || this.renewAllBusy) return;
-    const key = this.checkoutKey(c);
-    if (!key || this.renewingKeys.has(key)) return;
-
-    this.renewingKeys.add(key);
+  private renewSingle(selected: AspenCheckout) {
+    const session = this.actionSession();
+    const key = checkoutKey(selected);
+    const c = this.ilsCheckouts.find((row) => checkoutKey(row) === key);
+    if (
+      !session ||
+      !key ||
+      !c ||
+      !this.checkoutCanRenew(c) ||
+      this.renewAllBusy
+    )
+      return;
+    const busy = this.renewingKeys;
+    if (busy.has(key)) return;
+    busy.add(key);
     this.checkouts
       .renewCheckout(c)
-      .pipe(finalize(() => this.renewingKeys.delete(key)))
+      .pipe(finalize(() => busy.delete(key)))
       .subscribe({
         next: (res) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           if (!res?.success) {
             this.toast.presentToast(res?.message || 'Could not renew.');
             return;
@@ -337,63 +383,67 @@ export class CheckoutsPage {
           this.refreshAfterRenewal(`Renewed: ${this.checkoutTitle(c)}`);
         },
         error: () => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           this.toast.presentToast('Could not renew.');
         },
       });
   }
 
-  private renewAll() {
-    const accountId = this.auth.snapshot().activeAccountId;
-    const renewable = (this.ilsCheckouts ?? []).filter((c) =>
-      this.checkoutCanRenew(c)
-    );
-    if (!renewable.length) return;
-
+  private renewAll(keys: Set<string>, session: ActiveProfileSession) {
+    if (
+      !this.auth.isActiveProfileSession(session) ||
+      this.renewAllBusy ||
+      this.renewingKeys.size
+    )
+      return;
     this.renewAllBusy = true;
-    this.renewingKeys = new Set(renewable.map((c) => this.checkoutKey(c)));
+    this.renewingKeys = keys;
 
-    from(renewable)
+    from(keys)
       .pipe(
-        concatMap((checkout, idx) =>
+        concatMap((key, idx) =>
           timer(idx === 0 ? 0 : CheckoutsPage.BULK_ACTION_DELAY_MS).pipe(
-            switchMap(() =>
-              this.auth.snapshot().activeAccountId === accountId
-                ? this.checkouts.renewCheckout(checkout)
-                : of(null)
-            ),
+            switchMap(() => {
+              if (!this.auth.isActiveProfileSession(session)) return of(null);
+              // Recheck eligibility at each dispatch, using only confirmed IDs.
+              const current = this.ilsCheckouts.find(
+                (row) => checkoutKey(row) === key
+              );
+              return current && this.checkoutCanRenew(current)
+                ? this.checkouts.renewCheckout(current)
+                : EMPTY;
+            }),
             map((res) => ({
-              checkout,
               success: !!res?.success,
-              message: (res?.message ?? '').toString().trim(),
-              raw: res?.raw,
               rateLimited: false,
             })),
             catchError((err) =>
               of({
-                checkout,
                 success: false,
-                message: '',
-                raw: null,
                 rateLimited: err?.status === 429,
               })
             )
           )
         ),
-        takeWhile(() => this.auth.snapshot().activeAccountId === accountId),
+        takeWhile(() => this.auth.isActiveProfileSession(session)),
         toArray(),
         finalize(() => {
+          if (this.renewingKeys !== keys) return;
           this.renewAllBusy = false;
-          this.renewingKeys.clear();
+          this.renewingKeys = new Set();
         })
       )
       .subscribe({
         next: (results) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           const ok = results.filter((r) => r.success).length;
           const failed = results.length - ok;
           const rateLimited = results.some((r) => r.rateLimited);
-          if (rateLimited) {
+          if (!results.length) {
+            this.toast.presentToast(
+              'No selected checkouts are still renewable.'
+            );
+          } else if (rateLimited) {
             const message =
               'Aspen rate-limited the bulk renew request. Some items may not have updated yet.';
             if (ok > 0) this.refreshAfterRenewal(message);
@@ -411,14 +461,15 @@ export class CheckoutsPage {
           }
         },
         error: () => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           this.toast.presentToast('Could not complete renew all.');
         },
       });
   }
 
   async openCheckout(c: AspenCheckout) {
-    const accountId = this.auth.snapshot().activeAccountId;
+    const session = this.actionSession();
+    if (!session) return;
     if (this.isMelcatCheckout(c)) {
       await this.openMelcatManager('checkout', c);
       return;
@@ -446,13 +497,17 @@ export class CheckoutsPage {
 
     const m = await this.modalCtrl.create({
       component: ItemDetailComponent,
-      componentProps: { hit },
+      componentProps: { hit, circulationSession: session },
     });
 
+    if (!this.auth.isActiveProfileSession(session)) {
+      m.remove();
+      return;
+    }
     this.globals.modal_open = true;
 
     m.onDidDismiss().then((res) => {
-      if (this.auth.snapshot().activeAccountId !== accountId) return;
+      if (!this.auth.isActiveProfileSession(session)) return;
       const data = res?.data;
       if (data?.refreshCheckouts) {
         const updatedCheckout = data?.checkout as
@@ -479,16 +534,6 @@ export class CheckoutsPage {
 
   get hasAnyData(): boolean {
     return (this.ilsCheckouts?.length ?? 0) > 0;
-  }
-
-  private checkoutKey(c: AspenCheckout): string {
-    const raw =
-      (c as any)?.itemId ??
-      (c as any)?.barcode ??
-      (c as any)?.id ??
-      (c as any)?.recordId ??
-      '';
-    return String(raw).trim();
   }
 
   private isMelcatCheckout(c: AspenCheckout | null | undefined): boolean {
@@ -541,7 +586,7 @@ export class CheckoutsPage {
   }
 
   private applyCheckoutMutation(updatedCheckout: AspenCheckout): void {
-    const updatedKey = this.checkoutKey(updatedCheckout);
+    const updatedKey = checkoutKey(updatedCheckout);
     if (!updatedKey) {
       this.ilsCheckouts = this.sortCheckouts([...(this.ilsCheckouts ?? [])]);
       return;
@@ -550,7 +595,7 @@ export class CheckoutsPage {
     let matched = false;
     this.ilsCheckouts = this.sortCheckouts(
       (this.ilsCheckouts ?? []).map((checkout) => {
-        if (this.checkoutKey(checkout) !== updatedKey) return checkout;
+        if (checkoutKey(checkout) !== updatedKey) return checkout;
         matched = true;
         return {
           ...(checkout as any),
@@ -574,17 +619,18 @@ export class CheckoutsPage {
   }
 
   private refreshAfterRenewal(successMessage?: string): void {
-    const accountId = this.auth.snapshot().activeAccountId;
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) return;
     // A network request alone can still return Aspen's cached due dates.
     this.checkouts.fetchFreshActiveCheckouts(true).subscribe({
       next: (list) => {
-        if (this.auth.snapshot().activeAccountId !== accountId) return;
+        if (!this.auth.isActiveProfileSession(session)) return;
         this.ilsCheckouts = this.sortCheckouts((list ?? []).slice());
         this.syncProfileCheckoutCount(this.ilsCheckouts.length);
         if (successMessage) this.toast.presentToast(successMessage);
       },
       error: () => {
-        if (this.auth.snapshot().activeAccountId !== accountId) return;
+        if (!this.auth.isActiveProfileSession(session)) return;
         this.toast.presentToast(
           successMessage
             ? `${successMessage} Could not refresh due dates. Pull to refresh.`

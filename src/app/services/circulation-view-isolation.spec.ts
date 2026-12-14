@@ -46,7 +46,14 @@ describe('Circulation view account isolation', () => {
     holds.setCachedHolds.and.resolveTo();
     checkouts = jasmine.createSpyObj<CheckoutsService>('CheckoutsService', ['renewCheckout', 'fetchFreshActiveCheckouts']);
     TestBed.configureTestingModule({ providers: [
-      { provide: AuthService, useValue: { snapshot: () => active, adjustActiveProfileCounts: adjustCounts } },
+      { provide: AuthService, useValue: {
+        snapshot: () => active,
+        adjustActiveProfileCounts: adjustCounts,
+        captureActiveProfileSession: () => active.activeAccountId
+          ? { accountId: active.activeAccountId, revision: 1 } : null,
+        isActiveProfileSession: (session: { accountId: string; revision: number } | null) =>
+          !!session && session.accountId === active.activeAccountId && session.revision === 1,
+      } },
       { provide: HoldsService, useValue: holds },
       { provide: CheckoutsService, useValue: checkouts },
       { provide: Globals, useValue: {} },

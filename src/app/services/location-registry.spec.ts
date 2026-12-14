@@ -82,6 +82,8 @@ describe('Runtime location registry integration', () => {
         {
           provide: AuthService,
           useValue: {
+            captureActiveProfileSession: () => ({ accountId: 'synthetic-account', revision: 1 }),
+            isActiveProfileSession: () => true,
             snapshot: () => ({
               isLoggedIn: true,
               activeAccountId: 'synthetic-account',

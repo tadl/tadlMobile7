@@ -33,7 +33,17 @@ describe('Checkout renewal refresh', () => {
   let original: AspenCheckout;
   let renewed: AspenCheckout;
 
+  let sheets: jasmine.SpyObj<ActionSheetController>;
+  let revision: number;
   beforeEach(() => {
+    revision = 1;
+    sheets = jasmine.createSpyObj<ActionSheetController>(
+      'ActionSheetController',
+      ['create']
+    );
+    sheets.create.and.resolveTo(
+      jasmine.createSpyObj<HTMLIonActionSheetElement>('Sheet', ['present'])
+    );
     original = {
       id: 101,
       itemId: 201,
@@ -85,6 +95,16 @@ describe('Checkout renewal refresh', () => {
           provide: AuthService,
           useValue: {
             snapshot: () => snapshot,
+            captureActiveProfileSession: () =>
+              snapshot.activeAccountId
+                ? { accountId: snapshot.activeAccountId, revision: revision }
+                : null,
+            isActiveProfileSession: (
+              session: { accountId: string; revision: number } | null
+            ) =>
+              !!session &&
+              session.accountId === snapshot.activeAccountId &&
+              session.revision === revision,
             adjustActiveProfileCounts: jasmine.createSpy(),
           },
         },
@@ -101,7 +121,7 @@ describe('Checkout renewal refresh', () => {
         { provide: AppCacheService, useValue: cache },
         { provide: ToastService, useValue: { presentToast: toast } },
         { provide: ModalController, useValue: modalController },
-        { provide: ActionSheetController, useValue: {} },
+        { provide: ActionSheetController, useValue: sheets },
         { provide: AlertController, useValue: {} },
         { provide: Router, useValue: {} },
         { provide: FormatFamilyService, useValue: {} },
@@ -140,6 +160,17 @@ describe('Checkout renewal refresh', () => {
       itemList: [],
     };
     return instance;
+  }
+
+  function confirm(instance: CheckoutsPage, count: number) {
+    void instance.confirmRenewAll();
+    tick();
+    const sheet = sheets.create.calls.mostRecent().args[0]!;
+    expect(sheet.subHeader).toContain(`Try to renew ${count} item`);
+    const button = sheet.buttons![0];
+    if (typeof button === 'string' || !button.handler)
+      throw new Error('Missing renewal handler');
+    return button.handler;
   }
 
   function renewalRequest() {
@@ -184,11 +215,58 @@ describe('Checkout renewal refresh', () => {
     expect(toast).toHaveBeenCalledWith('Renewed: Example checkout');
   }));
 
+  it('renews only filtered copies captured at confirmation even if the filter or list changes', fakeAsync(() => {
+    const instance = page();
+    instance.ilsCheckouts.push({ ...original, title: 'Hidden', itemId: 202 });
+    instance.setQuery('Example');
+    const submit = confirm(instance, 1);
+    instance.setQuery('');
+    instance.ilsCheckouts.push({ ...original, itemId: 203 });
+    submit();
+    const request = renewalRequest();
+    expect(request.request.params.get('itemBarcode')).toBe('201');
+    request.flush({ result: { success: true } });
+    checkoutRefresh().flush({
+      result: { success: true, checkedOutItems: [renewed] },
+    });
+    tick(1000);
+    expect(instance.renewAllBusy).toBeFalse();
+  }));
+
+  it('skips removed and newly ineligible copies at dispatch', fakeAsync(() => {
+    const instance = page();
+    instance.ilsCheckouts.push(
+      { ...original, itemId: 202 },
+      { ...original, itemId: 203 }
+    );
+    confirm(instance, 3)();
+    renewalRequest().flush({ result: { success: true } });
+    instance.ilsCheckouts = [
+      original,
+      { ...original, itemId: 202, canRenew: false },
+    ];
+    tick(950);
+    checkoutRefresh().flush({
+      result: { success: true, checkedOutItems: [renewed] },
+    });
+    tick();
+    expect(instance.renewAllBusy).toBeFalse();
+  }));
+
+  it('ignores renewal confirmation from an earlier login on the same account', fakeAsync(() => {
+    const instance = page();
+    const submit = confirm(instance, 1);
+    revision++;
+    submit();
+    tick();
+    expect(instance.renewAllBusy).toBeFalse();
+  }));
+
   it('refreshes successful bulk renewals even if another renewal is rate-limited', fakeAsync(() => {
     const instance = page();
     const other = { ...original, id: 103, itemId: 203 };
     instance.ilsCheckouts.push(other);
-    (instance as unknown as { renewAll(): void }).renewAll();
+    confirm(instance, 2)();
     renewalRequest().flush({ result: { success: true } });
     tick(450);
     http
@@ -242,6 +320,52 @@ describe('Checkout renewal refresh', () => {
     http.expectNone(
       (request) => request.params.get('method') === 'getPatronCheckedOutItems'
     );
+  }));
+
+  for (const fail of [true, false]) {
+    it(`details ${
+      fail
+        ? 'keep a cached checkout on a failed read'
+        : 'remove a checkout on a confirmed fresh miss'
+    }`, fakeAsync(() => {
+      const instance = details();
+      instance.checkout = null;
+      instance.hit.key = 'synthetic-work';
+      const cached = { ...original, groupedWorkId: instance.hit.key };
+      cache.read.and.resolveTo([cached]);
+      (
+        instance as unknown as { refreshCheckoutForThisItem(): void }
+      ).refreshCheckoutForThisItem();
+      tick();
+      expect(instance.checkout as AspenCheckout | null).toEqual(cached);
+      const request = http.expectOne(
+        (req) => req.params.get('method') === 'getPatronCheckedOutItems'
+      );
+      request.flush({
+        result: {
+          success: !fail,
+          checkedOutItems: [{ ...cached, itemId: 202 }],
+        },
+      });
+      tick();
+      expect(instance.checkout as AspenCheckout | null).toEqual(
+        fail ? cached : null
+      );
+      expect(instance.checkoutCanRenew()).toBe(fail);
+    }));
+  }
+
+  it('checks the seeded physical copy against a fresh response and removes a returned item', fakeAsync(() => {
+    const instance = details();
+    instance.hit.key = 'synthetic-work';
+    instance.checkout = { ...original, groupedWorkId: 'synthetic-work' };
+    (
+      instance as unknown as { refreshCheckoutForThisItem(): void }
+    ).refreshCheckoutForThisItem();
+    checkoutRefresh().flush({ result: { success: true, checkedOutItems: [] } });
+    tick();
+    expect(instance.checkout).toBeNull();
+    expect(instance.checkoutCanRenew()).toBeFalse();
   }));
 
   it('refreshes item details and identifies the physical copy even when two copies share a record', fakeAsync(() => {

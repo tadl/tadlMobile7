@@ -15,11 +15,11 @@ import {
   type ActionSheetButton,
 } from '@ionic/angular/lazy';
 import { Router } from '@angular/router';
-import { Subscription, of } from 'rxjs';
+import { Subscription, of, type Observable } from 'rxjs';
 import { catchError, finalize, map, switchMap } from 'rxjs/operators';
 import { lastValueFrom } from 'rxjs';
 
-import { Globals } from '../../globals';
+import { Globals, type AspenPickupLocationOption } from '../../globals';
 import { ToastService } from '../../services/toast.service';
 import {
   ItemService,
@@ -28,12 +28,25 @@ import {
   AspenFormatVariationsResult,
 } from '../../services/item.service';
 import { AspenSearchHit } from '../../services/search.service';
-import { HoldsService } from '../../services/holds.service';
+import {
+  HoldsService,
+  type HoldTarget,
+  type HoldAction,
+  type HoldChange,
+  holdId,
+  applyHoldChange,
+  pickupUpdate,
+  canManageHold,
+  holdDisplayState,
+} from '../../services/holds.service';
 import type { AspenHold } from '../../services/holds.service';
-import { CheckoutsService } from '../../services/checkouts.service';
+import {
+  CheckoutsService,
+  checkoutKey,
+} from '../../services/checkouts.service';
 import type { AspenCheckout } from '../../services/checkouts.service';
 import { ListsService, type AspenUserList } from '../../services/lists.service';
-import { AuthService } from '../../services/auth.service';
+import { AuthService, type ActiveProfileSession } from '../../services/auth.service';
 import { CopyDetailsPopoverComponent } from '../copy-details-popover/copy-details-popover.component';
 import { HoldSupportService } from '../../services/hold-support.service';
 import { ListLookupService } from '../../services/list-lookup.service';
@@ -117,6 +130,7 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
   private alertCtrl = inject(AlertController);
 
   @Input() hit!: AspenSearchHit;
+  @Input() circulationSession?: ActiveProfileSession;
   @Input() listContext: ItemDetailListContext | null = null;
 
   work: AspenGroupedWork | null = null;
@@ -176,7 +190,9 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
   private ownedListIdsLoaded = false;
 
   /** set to true when we mutate holds so HoldsPage can refresh on dismiss */
-  private needsHoldsRefresh = false;
+  private holdChanges: HoldChange[] = [];
+  private reloadHolds = false;
+  private holdOperations = new Subscription();
 
   /** set to true when we mutate checkouts so CheckoutsPage can refresh on dismiss */
   private needsCheckoutsRefresh = false;
@@ -193,9 +209,12 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     this.circulationAccountId = this.auth.snapshot().activeAccountId;
     this.listContextAccountId = this.circulationAccountId;
     // If opened from Holds/Checkouts pages, we already have the object in hit.raw
-    this.hold = this.extractHoldFromHit(this.hit);
+    const allowSeed =
+      !this.circulationSession ||
+      this.auth.isActiveProfileSession(this.circulationSession);
+    this.hold = allowSeed ? this.extractHoldFromHit(this.hit) : null;
     this.holdsForItem = this.hold ? [this.hold] : [];
-    this.checkout = this.extractCheckoutFromHit(this.hit);
+    this.checkout = allowSeed ? this.extractCheckoutFromHit(this.hit) : null;
     void this.seedKnownListMemberships();
     this.authStateSub = this.auth.authState().subscribe((state) => {
       const accountId = state?.isLoggedIn
@@ -214,7 +233,10 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
         this.hold = null;
         this.holdsForItem = [];
         this.checkout = null;
-        this.needsHoldsRefresh = false;
+        this.holdOperations.unsubscribe();
+        this.holdOperations = new Subscription();
+        this.holdChanges = [];
+        this.reloadHolds = false;
         this.needsCheckoutsRefresh = false;
         if (accountId) void this.seedKnownListMemberships();
       }
@@ -261,6 +283,7 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     this.workSub?.unsubscribe();
     this.metadataSubscriptions.unsubscribe();
     this.authStateSub?.unsubscribe();
+    this.holdOperations.unsubscribe();
   }
 
   close() {
@@ -426,7 +449,8 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
           (list): ActionSheetButton => ({
             text: this.actionListLabel(list),
             role: 'destructive',
-            handler: () => this.confirmRemoveFromNamedList(list, recordId, context),
+            handler: () =>
+              this.confirmRemoveFromNamedList(list, recordId, context),
           })
         ),
         { text: 'Close', role: 'cancel' },
@@ -457,11 +481,17 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
 
   private isListContextCurrent(context: ItemListActionContext): boolean {
     const current = this.listActionContext();
-    return !this.destroyed && current.accountId === context.accountId &&
-      current.revision === context.revision && current.recordId === context.recordId;
+    return (
+      !this.destroyed &&
+      current.accountId === context.accountId &&
+      current.revision === context.revision &&
+      current.recordId === context.recordId
+    );
   }
 
-  private async getListsForAction(context: ItemListActionContext): Promise<AspenUserList[] | null> {
+  private async getListsForAction(
+    context: ItemListActionContext
+  ): Promise<AspenUserList[] | null> {
     const loggedIn = await this.ensureLoggedInForInteractiveAction(
       'Log in to manage lists'
     );
@@ -477,7 +507,8 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
       this.availableLists = lists.slice();
       return lists;
     } catch {
-      if (this.isListContextCurrent(context)) this.toast.presentToast('Could not load your lists.');
+      if (this.isListContextCurrent(context))
+        this.toast.presentToast('Could not load your lists.');
       return null;
     }
   }
@@ -489,7 +520,11 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     return base;
   }
 
-  private addRecordToList(list: AspenUserList, recordId: string, context: ItemListActionContext) {
+  private addRecordToList(
+    list: AspenUserList,
+    recordId: string,
+    context: ItemListActionContext
+  ) {
     const listId = (list?.id ?? '').toString().trim();
     if (!listId || !recordId || !this.isListContextCurrent(context)) return;
     if (this.listActionBusy) return;
@@ -505,9 +540,11 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     this.listActionBusy = true;
     this.lists
       .addTitlesToList(listId, [recordId])
-      .pipe(finalize(() => {
-        if (this.isListContextCurrent(context)) this.listActionBusy = false;
-      }))
+      .pipe(
+        finalize(() => {
+          if (this.isListContextCurrent(context)) this.listActionBusy = false;
+        })
+      )
       .subscribe({
         next: (res) => {
           if (!this.isListContextCurrent(context)) return;
@@ -528,7 +565,8 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
           this.toast.presentToast(res?.message || 'Added to list.');
         },
         error: () => {
-          if (this.isListContextCurrent(context)) this.toast.presentToast('Could not add to list.');
+          if (this.isListContextCurrent(context))
+            this.toast.presentToast('Could not add to list.');
         },
       });
   }
@@ -562,15 +600,21 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     await confirmSheet.present();
   }
 
-  private removeRecordFromList(listId: string, recordId: string, context: ItemListActionContext) {
+  private removeRecordFromList(
+    listId: string,
+    recordId: string,
+    context: ItemListActionContext
+  ) {
     if (this.listActionBusy || !this.isListContextCurrent(context)) return;
 
     this.listActionBusy = true;
     this.lists
       .removeTitlesFromList(listId, [recordId])
-      .pipe(finalize(() => {
-        if (this.isListContextCurrent(context)) this.listActionBusy = false;
-      }))
+      .pipe(
+        finalize(() => {
+          if (this.isListContextCurrent(context)) this.listActionBusy = false;
+        })
+      )
       .subscribe({
         next: (res) => {
           if (!this.isListContextCurrent(context)) return;
@@ -587,7 +631,8 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
           this.toast.presentToast(res?.message || 'Removed from list.');
         },
         error: () => {
-          if (this.isListContextCurrent(context)) this.toast.presentToast('Could not remove from list.');
+          if (this.isListContextCurrent(context))
+            this.toast.presentToast('Could not remove from list.');
         },
       });
   }
@@ -689,7 +734,8 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
       {
         text: 'View list',
         handler: () => {
-          if (this.isListContextCurrent(context)) return this.openKnownList(m.listId, m.listTitle);
+          if (this.isListContextCurrent(context))
+            return this.openKnownList(m.listId, m.listTitle);
           return;
         },
       },
@@ -724,7 +770,11 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     const id = (listId ?? '').toString().trim();
     if (!id) return false;
     const contextListId = (this.listContext?.listId ?? '').toString().trim();
-    if (contextListId && contextListId === id && this.listContextAccountId === this.auth.snapshot().activeAccountId) {
+    if (
+      contextListId &&
+      contextListId === id &&
+      this.listContextAccountId === this.auth.snapshot().activeAccountId
+    ) {
       return this.listContext?.canEdit !== false;
     }
     return this.ownedListIds.has(id);
@@ -774,7 +824,10 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     }
   }
 
-  private async createListAndAddRecord(recordId: string, context: ItemListActionContext): Promise<void> {
+  private async createListAndAddRecord(
+    recordId: string,
+    context: ItemListActionContext
+  ): Promise<void> {
     const basics = await this.promptListBasics('Create List', context);
     if (!basics || !this.isListContextCurrent(context)) return;
 
@@ -784,11 +837,13 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     if (this.listActionBusy) return;
     this.listActionBusy = true;
     try {
-      const res = await lastValueFrom(this.lists
-        .createList(basics.title, basics.description, isPublic)
-        .pipe(finalize(() => {
-          if (this.isListContextCurrent(context)) this.listActionBusy = false;
-        })));
+      const res = await lastValueFrom(
+        this.lists.createList(basics.title, basics.description, isPublic).pipe(
+          finalize(() => {
+            if (this.isListContextCurrent(context)) this.listActionBusy = false;
+          })
+        )
+      );
       if (!this.isListContextCurrent(context)) return;
       if (!res?.success || !res?.listId) {
         this.toast.presentToast(res?.message || 'Could not create list.');
@@ -810,7 +865,8 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
       // Creation must finish and release its busy state before adding the title.
       this.addRecordToList(createdList, recordId, context);
     } catch {
-      if (this.isListContextCurrent(context)) this.toast.presentToast('Could not create list.');
+      if (this.isListContextCurrent(context))
+        this.toast.presentToast('Could not create list.');
     }
   }
 
@@ -949,7 +1005,8 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
   }
 
   renewCheckout() {
-    const accountId = this.auth.snapshot().activeAccountId;
+    const session = this.auth.captureActiveProfileSession();
+    if (!session || this.destroyed) return;
     if (!this.checkout || this.checkoutActionBusy) return;
 
     if (!this.checkoutCanRenew()) {
@@ -964,29 +1021,23 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
       .renewCheckout(checkout)
       .pipe(
         switchMap((res) => {
-          if (this.auth.snapshot().activeAccountId !== accountId)
-            return of(null);
+          if (!this.auth.isActiveProfileSession(session)) return of(null);
           if (!res?.success) return of(res);
 
           this.needsCheckoutsRefresh = true;
           // renewItem returns a message, not the updated due date or renewal count.
           return this.checkouts.fetchFreshActiveCheckouts(true).pipe(
             map((list) => {
-              if (this.auth.snapshot().activeAccountId !== accountId)
-                return null;
+              if (!this.auth.isActiveProfileSession(session)) return null;
               this.checkout =
-                list.find((candidate) =>
-                  checkout.itemId != null
-                    ? candidate.itemId === checkout.itemId
-                    : checkout.barcode
-                    ? candidate.barcode === checkout.barcode
-                    : candidate.id === checkout.id
+                list.find(
+                  (candidate) =>
+                    checkoutKey(candidate) === checkoutKey(checkout)
                 ) ?? null;
               return res;
             }),
             catchError(() => {
-              if (this.auth.snapshot().activeAccountId !== accountId)
-                return of(null);
+              if (!this.auth.isActiveProfileSession(session)) return of(null);
               this.toast.presentToast(
                 'Renewed, but could not refresh the due date. Close details and pull to refresh.'
               );
@@ -998,7 +1049,7 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
       )
       .subscribe({
         next: (res) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           if (!res) return;
           if (!res?.success) {
             this.toast.presentToast(res?.message || 'Could not renew.');
@@ -1008,7 +1059,7 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
           this.toast.presentToast(`Renewed: ${this.itemDisplayTitle()}`);
         },
         error: () => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           this.toast.presentToast('Could not renew.');
         },
       });
@@ -1052,52 +1103,13 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
   }
 
   holdIsFrozen(hold?: AspenHold | null): boolean {
-    const h: any = hold ?? this.hold;
-    if (!h) return false;
-    if (h?.frozen === true) return true;
-    const status = (h?.statusMessage ?? h?.status ?? '')
-      .toString()
-      .toLowerCase();
-    return (
-      status.includes('frozen') ||
-      status.includes('suspend') ||
-      status.includes('suspended')
-    );
+    const h = hold ?? this.hold;
+    return !!h && holdDisplayState(h) === 'frozen';
   }
 
   holdIsReady(hold?: AspenHold | null): boolean {
-    const h: any = hold ?? this.hold;
-    if (!h) return false;
-    if (h?.available === true) return true;
-    const status = (h?.statusMessage ?? h?.status ?? '')
-      .toString()
-      .toLowerCase();
-    return (
-      status.includes('ready to pickup') ||
-      status.includes('ready for pickup') ||
-      status.includes('ready')
-    );
-  }
-
-  holdCanFreeze(hold?: AspenHold | null): boolean {
-    const h: any = hold ?? this.hold;
-    if (!h || this.holdIsReady(h)) return false;
-    if (h?.canFreeze === true) return true;
-    if (h?.freezable === true) return true;
-    return (h?.allowFreezeHolds ?? '').toString().trim() === '1';
-  }
-
-  private holdHasManageableIdentity(hold?: AspenHold | null): boolean {
-    const h: any = hold ?? this.hold;
-    if (!h) return false;
-    const holdId = Number(h?.cancelId ?? h?.id ?? 0);
-    const recordId = Number(h?.recordId ?? 0);
-    return (
-      Number.isFinite(holdId) &&
-      holdId > 0 &&
-      Number.isFinite(recordId) &&
-      recordId > 0
-    );
+    const h = hold ?? this.hold;
+    return !!h && holdDisplayState(h) === 'ready';
   }
 
   holdStatusText(hold?: AspenHold | null): string {
@@ -1179,390 +1191,231 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     }
   }
 
-  freezeHold() {
-    const accountId = this.auth.snapshot().activeAccountId;
-    if (!this.hold || this.holdActionBusy) return;
-    if (this.holdIsReady()) return;
-    if (!this.holdCanFreeze(this.hold)) return;
-    if (!this.holdHasManageableIdentity(this.hold)) return;
-
-    this.holdActionBusy = true;
-    this.holds.freezeHold(this.hold).subscribe({
-      next: (res) => {
-        if (this.auth.snapshot().activeAccountId !== accountId) {
-          this.holdActionBusy = false;
-          return;
-        }
-        if (!res?.success) {
-          this.holdActionBusy = false;
-          this.toast.presentToast('Could not freeze hold.');
-          return;
-        }
-
-        this.holdActionBusy = false;
-        this.needsHoldsRefresh = true;
-
-        // optimistic UI update
-        (this.hold as any).frozen = true;
-        (this.hold as any).statusMessage = 'Frozen';
-        (this.hold as any).status = 'Frozen';
-        this.syncHoldAcrossItemState(this.hold);
-        this.holds.upsertCachedHold(this.hold!).catch(() => {});
-
-        this.toast.presentToast(
-          `Hold frozen: ${this.holdToastTitle(this.hold)}`
-        );
-      },
-      error: () => {
-        if (this.auth.snapshot().activeAccountId !== accountId) {
-          this.holdActionBusy = false;
-          return;
-        }
-        this.reconcileHoldMutationAfterUnknownError(this.hold, true);
-      },
-    });
+  private resolveHold(
+    target: HoldTarget,
+    action?: HoldAction
+  ): AspenHold | null {
+    if (
+      this.destroyed ||
+      this.holdActionBusy ||
+      !this.auth.isActiveProfileSession(target.session)
+    )
+      return null;
+    const current = this.holdsForItem.find((h) => holdId(h) === target.id);
+    if (current && (!action || canManageHold(current, action))) return current;
+    this.toast.presentToast(
+      'This hold has changed. Please check its current status.'
+    );
+    void this.refreshHoldForThisItemFromFreshFetch();
+    return null;
   }
 
-  thawHold() {
-    const accountId = this.auth.snapshot().activeAccountId;
-    if (!this.hold || this.holdActionBusy) return;
-    if (this.holdIsReady()) return;
-    if (!this.holdHasManageableIdentity(this.hold)) return;
-
-    this.holdActionBusy = true;
-    this.holds.thawHold(this.hold).subscribe({
-      next: (res) => {
-        if (this.auth.snapshot().activeAccountId !== accountId) {
-          this.holdActionBusy = false;
-          return;
-        }
-        if (!res?.success) {
-          this.holdActionBusy = false;
-          this.toast.presentToast('Could not thaw hold.');
-          return;
-        }
-
-        this.holdActionBusy = false;
-        this.needsHoldsRefresh = true;
-
-        // optimistic UI update
-        (this.hold as any).frozen = false;
-        (this.hold as any).statusMessage = 'Pending';
-        (this.hold as any).status = 'Pending';
-        this.syncHoldAcrossItemState(this.hold);
-        this.holds.upsertCachedHold(this.hold!).catch(() => {});
-
-        this.toast.presentToast(
-          `Hold thawed: ${this.holdToastTitle(this.hold)}`
-        );
-      },
-      error: () => {
-        if (this.auth.snapshot().activeAccountId !== accountId) {
-          this.holdActionBusy = false;
-          return;
-        }
-        this.reconcileHoldMutationAfterUnknownError(this.hold, false);
-      },
-    });
-  }
-
-  private reconcileHoldMutationAfterUnknownError(
-    hold: AspenHold | null,
-    targetFrozen: boolean
+  private runHoldAction<T>(
+    target: HoldTarget,
+    request: Observable<T>,
+    failure: string,
+    next: (result: T) => void
   ) {
-    const accountId = this.auth.snapshot().activeAccountId;
-    if (!hold) {
-      this.holdActionBusy = false;
-      this.toast.presentToast(
-        targetFrozen ? 'Could not freeze hold.' : 'Could not thaw hold.'
-      );
-      return;
-    }
-
-    this.holds.verifyHoldFrozenStateAfterDelay(hold, targetFrozen).subscribe({
-      next: (verified) => {
-        if (this.auth.snapshot().activeAccountId !== accountId) return;
-        if (verified) {
-          this.needsHoldsRefresh = true;
-          this.hold = verified;
-          (this.hold as any).statusMessage = targetFrozen
-            ? 'Frozen'
-            : 'Pending';
-          (this.hold as any).status = targetFrozen ? 'Frozen' : 'Pending';
-          this.syncHoldAcrossItemState(verified);
-          this.holds.upsertCachedHold(verified).catch(() => {});
-          this.toast.presentToast(
-            targetFrozen
-              ? `Hold frozen: ${this.holdToastTitle(verified)}`
-              : `Hold thawed: ${this.holdToastTitle(verified)}`
-          );
-          return;
-        }
-
-        this.toast.presentToast(
-          targetFrozen ? 'Could not freeze hold.' : 'Could not thaw hold.'
-        );
-      },
-      error: () => {
-        if (this.auth.snapshot().activeAccountId !== accountId) return;
-        this.toast.presentToast(
-          targetFrozen ? 'Could not freeze hold.' : 'Could not thaw hold.'
-        );
-      },
-      complete: () => {
-        this.holdActionBusy = false;
-      },
-    });
+    this.holdActionBusy = true;
+    this.holdOperations.add(
+      request.pipe(finalize(() => (this.holdActionBusy = false))).subscribe({
+        next: (result) => {
+          if (this.auth.isActiveProfileSession(target.session)) next(result);
+        },
+        error: () => {
+          if (this.auth.isActiveProfileSession(target.session))
+            this.toast.presentToast(failure);
+        },
+      })
+    );
   }
 
-  async confirmCancelHold() {
-    if (!this.hold || this.holdActionBusy) return;
+  private applyChange(change: HoldChange) {
+    this.holdChanges.push(change);
+    this.holdsForItem = applyHoldChange(this.holdsForItem, change);
+    const changed = this.holdsForItem.find((h) => holdId(h) === change.id);
+    if (holdId(this.hold) === change.id)
+      this.hold = changed ?? this.holdsForItem[0] ?? null;
+    if (changed) void this.holds.upsertCachedHold(changed).catch(() => {});
+  }
 
+  private toggleHoldFrozen(target: HoldTarget, action: 'freeze' | 'thaw') {
+    const hold = this.resolveHold(target, action);
+    if (!hold) return;
+    const frozen = action === 'freeze';
+    const failure = `Could not ${action} hold.`;
+    this.runHoldAction(
+      target,
+      this.holds.setHoldFrozen(hold, frozen),
+      failure,
+      (update) => {
+        if (!update) {
+          this.toast.presentToast(failure);
+          return;
+        }
+        this.applyChange({ id: target.id, update });
+        this.toast.presentToast(
+          `Hold ${frozen ? 'frozen' : 'thawed'}: ${this.holdToastTitle(hold)}`
+        );
+      }
+    );
+  }
+
+  private async confirmCancelHold(target: HoldTarget) {
+    const hold = this.resolveHold(target, 'cancel');
+    if (!hold) return;
     const sheet = await this.actionSheet.create({
       header: 'Cancel hold?',
+      subHeader: this.holdFormatText(hold),
       buttons: [
         {
           text: 'Cancel Hold',
           role: 'destructive',
-          handler: () => this.cancelHoldNow(),
+          handler: () => this.cancelHoldNow(target),
         },
         { text: 'Keep Hold', role: 'cancel' },
       ],
     });
-
-    await sheet.present();
+    if (this.auth.isActiveProfileSession(target.session)) await sheet.present();
   }
 
-  private cancelHoldNow() {
-    const accountId = this.auth.snapshot().activeAccountId;
-    if (!this.hold || this.holdActionBusy) return;
-    if (!this.holdHasManageableIdentity(this.hold)) return;
-
-    const selected = this.hold;
-    const canceledHoldId =
-      Number((selected as any)?.cancelId ?? (selected as any)?.id ?? 0) || 0;
-    const canceledRecordId = ((selected as any)?.recordId ?? '')
-      .toString()
-      .trim();
-
-    this.holdActionBusy = true;
-    this.holds
-      .cancelHold(this.hold)
-      .pipe(finalize(() => (this.holdActionBusy = false)))
-      .subscribe({
-        next: (res) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          if (!res?.success) {
-            this.toast.presentToast(res?.message || 'Could not cancel hold.');
-            return;
-          }
-
-          this.needsHoldsRefresh = true;
-          const wasReady = this.holdIsReady(selected);
-          this.auth.adjustActiveProfileCounts({
-            holds: -1,
-            holdsReady: wasReady ? -1 : 0,
-            holdsRequested: wasReady ? 0 : -1,
-          });
-
-          this.toast.presentToast(
-            `Hold cancelled: ${this.holdToastTitle(selected)}`
-          );
-          this.holds.removeCachedHold(selected).catch(() => {});
-
-          // Keep modal open and update local state without re-fetching.
-          this.holdsForItem = this.holdsForItem.filter((h) => {
-            const id = Number((h as any)?.cancelId ?? (h as any)?.id ?? 0) || 0;
-            if (canceledHoldId && id === canceledHoldId) return false;
-            if (!canceledHoldId && canceledRecordId) {
-              const rid = ((h as any)?.recordId ?? '').toString().trim();
-              if (rid && rid === canceledRecordId) return false;
-            }
-            return true;
-          });
-          this.hold = this.holdsForItem[0] ?? null;
-        },
-        error: () => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          this.toast.presentToast('Could not cancel hold.');
-        },
+  private cancelHoldNow(target: HoldTarget) {
+    const hold = this.resolveHold(target, 'cancel');
+    if (!hold) return;
+    const failure = 'Could not cancel hold.';
+    this.runHoldAction(target, this.holds.cancelHold(hold), failure, (res) => {
+      if (!res.success) {
+        this.toast.presentToast(res.message || failure);
+        return;
+      }
+      const wasReady = this.holdIsReady(hold);
+      this.auth.adjustActiveProfileCounts({
+        holds: -1,
+        holdsReady: wasReady ? -1 : 0,
+        holdsRequested: wasReady ? 0 : -1,
       });
+      this.applyChange({ id: target.id, update: null });
+      void this.holds.removeCachedHold(hold).catch(() => {});
+      this.toast.presentToast(`Hold cancelled: ${this.holdToastTitle(hold)}`);
+    });
   }
 
-  async changePickupLocation() {
-    if (!this.hold || this.holdActionBusy) return;
-    if (this.holdIsReady()) return;
-    if (!this.holdHasManageableIdentity(this.hold)) return;
-
-    const holdId =
-      Number((this.hold as any)?.cancelId ?? (this.hold as any)?.id ?? 0) || 0;
-    if (!holdId) {
-      this.toast.presentToast('This hold is missing a hold id.');
-      return;
-    }
-
-    const currentCode = ((this.hold as any)?.currentPickupId ?? '')
-      .toString()
-      .trim();
-
+  private async changePickupLocation(target: HoldTarget) {
+    const hold = this.resolveHold(target, 'pickup');
+    if (!hold) return;
     const buttons: ActionSheetButton[] = this.globals.pickupLocations.map(
       (loc) => ({
-        text: loc.code === currentCode ? `${loc.name} (Current)` : loc.name,
-        handler: () =>
-          this.changePickupLocationNow(
-            holdId,
-            this.globals.pickupAspenNewLocation(loc)
-          ),
+        text:
+          loc.code === hold['currentPickupId']
+            ? `${loc.name} (Current)`
+            : loc.name,
+        handler: () => this.changePickupLocationNow(target, loc),
       })
     );
-
     buttons.push({ text: 'Close', role: 'cancel' });
-
     const sheet = await this.actionSheet.create({
       header: 'Choose pickup location',
       buttons,
     });
-
-    await sheet.present();
+    if (this.auth.isActiveProfileSession(target.session)) await sheet.present();
   }
 
-  private changePickupLocationNow(holdId: number, newLocation: string) {
-    const accountId = this.auth.snapshot().activeAccountId;
-    if (!this.hold || this.holdActionBusy) return;
-
-    const parsed = this.parseAspenNewLocation(newLocation);
-
-    this.holdActionBusy = true;
-    this.holds
-      .changeHoldPickUpLocation(holdId, newLocation, null)
-      .pipe(finalize(() => (this.holdActionBusy = false)))
-      .subscribe({
-        next: (res) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          if (!res?.success) {
-            this.toast.presentToast(
-              res?.message || 'Could not change pickup location.'
-            );
-            return;
-          }
-
-          this.needsHoldsRefresh = true;
-
-          // optimistic UI update (correct field shapes)
-          if (parsed) {
-            (this.hold as any).currentPickupId = parsed.code;
-            (this.hold as any).currentPickupName =
-              this.globals.pickupNameForCode(parsed.code) ??
-              (this.hold as any).currentPickupName;
-
-            (this.hold as any).pickupLocationId = parsed.id;
-            (this.hold as any).pickupLocationName =
-              this.globals.pickupNameForCode(parsed.code) ??
-              (this.hold as any).pickupLocationName;
-          }
-          this.syncHoldAcrossItemState(this.hold);
-          this.holds.upsertCachedHold(this.hold!).catch(() => {});
-
-          const title = this.holdToastTitle(this.hold);
-          const pickupName = parsed
-            ? this.globals.pickupNameForCode(parsed.code)
-            : '';
-          this.toast.presentToast(
-            pickupName
-              ? `Pickup location updated for ${title}: ${pickupName}`
-              : `Pickup location updated: ${title}`
-          );
-        },
-        error: () => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          this.toast.presentToast('Could not change pickup location.');
-        },
-      });
+  private changePickupLocationNow(
+    target: HoldTarget,
+    loc: AspenPickupLocationOption
+  ) {
+    const hold = this.resolveHold(target, 'pickup');
+    if (!hold) return;
+    const failure = 'Could not change pickup location.';
+    const location = this.globals.pickupAspenNewLocation(loc);
+    this.runHoldAction(
+      target,
+      this.holds.changeHoldPickUpLocation(target.id, location, null),
+      failure,
+      (res) => {
+        if (!res.success) {
+          this.toast.presentToast(res.message || failure);
+          return;
+        }
+        this.applyChange({ id: target.id, update: pickupUpdate(loc) });
+        this.toast.presentToast(
+          `Pickup location updated for ${this.holdToastTitle(hold)}: ${
+            loc.name
+          }`
+        );
+      }
+    );
   }
 
   async openHoldManager() {
-    if (!this.holdsForItem.length || this.holdActionBusy) return;
-
+    if (!this.holdsForItem.length || this.holdActionBusy || this.destroyed)
+      return;
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) return;
     if (this.holdsForItem.length === 1) {
-      this.hold = this.holdsForItem[0];
-      await this.openActionsForCurrentHold();
+      await this.openHoldActions(session, holdId(this.holdsForItem[0]));
       return;
     }
-
     const picker = await this.actionSheet.create({
       header: 'Choose hold to manage',
       buttons: [
-        ...this.holdsForItem.map(
-          (h): ActionSheetButton => ({
+        ...this.holdsForItem.map((h): ActionSheetButton => {
+          const id = holdId(h);
+          return {
             text: `${this.holdFormatText(h)} • ${this.holdStatusText(h)}`,
-            handler: () => {
-              this.hold = h;
-              void this.openActionsForCurrentHold();
-            },
-          })
-        ),
+            handler: () => this.openHoldActions(session, id),
+          };
+        }),
         { text: 'Close', role: 'cancel' },
       ],
     });
-    await picker.present();
+    if (this.auth.isActiveProfileSession(session)) await picker.present();
   }
 
-  private async openActionsForCurrentHold() {
-    if (!this.hold) return;
-    if (!this.holdHasManageableIdentity(this.hold)) {
-      const refreshed = await this.refreshHoldForThisItemFromFreshFetch();
-      if (
-        !refreshed ||
-        !this.hold ||
-        !this.holdHasManageableIdentity(this.hold)
-      ) {
-        this.toast.presentToast(
-          'Refreshing hold details. Please try again in a moment.'
-        );
-        return;
-      }
+  private async openHoldActions(
+    session: ActiveProfileSession,
+    id: number | null
+  ) {
+    if (!this.auth.isActiveProfileSession(session) || this.destroyed) return;
+    if (!id) {
+      // An optimistic placement has no actionable ID. A refresh may return siblings.
+      this.toast.presentToast(
+        'Refreshing hold details. Please try again in a moment.'
+      );
+      void this.refreshHoldForThisItemFromFreshFetch();
+      return;
     }
-    const isReady = this.holdIsReady(this.hold);
-    const isFrozen = this.holdIsFrozen(this.hold);
-
+    const target = { session, id };
+    const hold = this.resolveHold(target);
+    if (!hold) return;
+    this.hold = hold;
     const buttons: ActionSheetButton[] = [];
-    if (!isReady && isFrozen) {
-      buttons.push({ text: 'Thaw', handler: () => this.thawHold() });
-    }
-    if (!isReady && !isFrozen && this.holdCanFreeze(this.hold)) {
-      buttons.push({ text: 'Freeze', handler: () => this.freezeHold() });
-    }
-    if (!isReady) {
+    const action = this.holdIsFrozen(hold) ? 'thaw' : 'freeze';
+    if (canManageHold(hold, action)) {
       buttons.push({
-        text: 'Change pickup location',
-        handler: () => this.changePickupLocation(),
+        text: action === 'thaw' ? 'Thaw' : 'Freeze',
+        handler: () => this.toggleHoldFrozen(target, action),
       });
     }
-    buttons.push({
-      text: 'Cancel Hold',
-      role: 'destructive',
-      handler: () => this.confirmCancelHold(),
-    });
+    if (canManageHold(hold, 'pickup')) {
+      buttons.push({
+        text: 'Change pickup location',
+        handler: () => this.changePickupLocation(target),
+      });
+    }
+    if (canManageHold(hold, 'cancel')) {
+      buttons.push({
+        text: 'Cancel Hold',
+        role: 'destructive',
+        handler: () => this.confirmCancelHold(target),
+      });
+    }
     buttons.push({ text: 'Close', role: 'cancel' });
-
     const actions = await this.actionSheet.create({
-      header: this.holdFormatText(this.hold),
+      header: this.holdFormatText(hold),
       buttons,
     });
-    await actions.present();
-  }
-
-  private parseAspenNewLocation(
-    s: string
-  ): { id: string; code: string } | null {
-    const raw = (s ?? '').trim();
-    if (!raw) return null;
-    const parts = raw.split('_');
-    if (parts.length < 2) return null;
-    const id = parts[0].trim();
-    const code = parts.slice(1).join('_').trim();
-    if (!id || !code) return null;
-    return { id, code };
+    if (this.auth.isActiveProfileSession(session)) await actions.present();
   }
 
   // ----------------------------
@@ -1776,38 +1629,6 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     return (value ?? '').toString().trim().toLowerCase().replace(/\s+/g, ' ');
   }
 
-  private syncHoldAcrossItemState(hold: AspenHold | null) {
-    if (!hold) return;
-    const holdId =
-      Number((hold as any)?.cancelId ?? (hold as any)?.id ?? 0) || 0;
-    const recordId = ((hold as any)?.recordId ?? '').toString().trim();
-
-    this.holdsForItem = (this.holdsForItem ?? []).map((h) => {
-      const hId = Number((h as any)?.cancelId ?? (h as any)?.id ?? 0) || 0;
-      const hRecordId = ((h as any)?.recordId ?? '').toString().trim();
-      if (holdId && hId === holdId)
-        return { ...(h as any), ...(hold as any) } as AspenHold;
-      if (!holdId && recordId && hRecordId === recordId)
-        return { ...(h as any), ...(hold as any) } as AspenHold;
-      return h;
-    });
-
-    if (this.hold) {
-      const currentId =
-        Number((this.hold as any)?.cancelId ?? (this.hold as any)?.id ?? 0) ||
-        0;
-      const currentRecordId = ((this.hold as any)?.recordId ?? '')
-        .toString()
-        .trim();
-      if (
-        (holdId && currentId === holdId) ||
-        (!holdId && recordId && currentRecordId === recordId)
-      ) {
-        this.hold = { ...(this.hold as any), ...(hold as any) } as AspenHold;
-      }
-    }
-  }
-
   private insertOptimisticPlacedHold(recordId: string, pickupBranch: string) {
     const groupedWorkId = (this.hit?.key ?? '').toString().trim();
     if (!groupedWorkId) return;
@@ -1971,15 +1792,23 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
 
   private async promptAndPlaceHold(recordId: string) {
     if (this.holdActionBusy) return;
+    const initiatingSession = this.auth.captureActiveProfileSession();
     const loggedIn = await this.ensureLoggedInForInteractiveAction(
       'Log in to place hold'
     );
-    if (!loggedIn) return;
+    if (
+      !loggedIn ||
+      this.destroyed ||
+      (initiatingSession &&
+        !this.auth.isActiveProfileSession(initiatingSession))
+    )
+      return;
 
-    const accountId = this.auth.snapshot().activeAccountId;
+    const session = this.auth.captureActiveProfileSession();
+    if (!session || this.destroyed) return;
     const defaultPickupBranch =
       await this.holdSupport.defaultPickupBranchCode();
-    if (this.auth.snapshot().activeAccountId !== accountId) return;
+    if (!this.auth.isActiveProfileSession(session)) return;
     if (defaultPickupBranch) {
       this.placeHoldNow(recordId, defaultPickupBranch);
       return;
@@ -1989,7 +1818,10 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     const buttons: ActionSheetButton[] = this.globals.pickupLocations.map(
       (loc) => ({
         text: loc.name,
-        handler: () => this.placeHoldNow(recordId, loc.code),
+        handler: () => {
+          if (this.auth.isActiveProfileSession(session))
+            this.placeHoldNow(recordId, loc.code);
+        },
       })
     );
     buttons.push({ text: 'Close', role: 'cancel' });
@@ -1999,11 +1831,12 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
       buttons,
     });
 
-    await sheet.present();
+    if (this.auth.isActiveProfileSession(session)) await sheet.present();
   }
 
   private placeHoldNow(recordId: string, pickupBranch: string) {
-    const accountId = this.auth.snapshot().activeAccountId;
+    const session = this.auth.captureActiveProfileSession();
+    if (!session || this.destroyed) return;
     if (this.holdActionBusy) return;
 
     this.holdActionBusy = true;
@@ -2012,13 +1845,13 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => (this.holdActionBusy = false)))
       .subscribe({
         next: (res) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           if (!res?.success) {
             this.toast.presentToast(res?.message || 'Could not place hold.');
             return;
           }
 
-          this.needsHoldsRefresh = true;
+          this.reloadHolds = true;
           this.auth.adjustActiveProfileCounts({ holds: 1, holdsRequested: 1 });
           void this.toast.presentHoldPlacedToast(
             `Hold placed: ${this.itemDisplayTitle()}`,
@@ -2028,10 +1861,10 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
           void this.refreshHoldForThisItemFromFreshFetch();
         },
         error: (err) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           const msg = (err?.message ?? '').toString().trim();
           if (msg === 'not_logged_in' || msg === 'missing_password') {
-            void this.retryPlaceHoldAfterLogin(recordId, pickupBranch);
+            void this.retryPlaceHoldAfterLogin(recordId, pickupBranch, session);
             return;
           }
           this.toast.presentToast('Could not place hold.');
@@ -2041,12 +1874,13 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
 
   private async retryPlaceHoldAfterLogin(
     recordId: string,
-    pickupBranch: string
+    pickupBranch: string,
+    session: ActiveProfileSession
   ): Promise<void> {
     const ok = await this.ensureLoggedInForInteractiveAction(
       'Log in to place hold'
     );
-    if (!ok) return;
+    if (!ok || !this.auth.isActiveProfileSession(session)) return;
     this.placeHoldNow(recordId, pickupBranch);
   }
 
@@ -2530,120 +2364,79 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
     return out;
   }
 
-  private refreshHoldForThisItem(force = false) {
-    const accountId = this.auth.snapshot().activeAccountId;
-    const key = (this.hit?.key ?? '').toString().trim();
-    if (!key) return;
-
+  private refreshHoldForThisItem() {
+    const key = this.hit?.key?.trim();
+    const session = this.auth.captureActiveProfileSession();
+    if (!session || !key || this.holdRefreshBusy) return;
     if (
-      !force &&
-      this.holdsForItem.length > 0 &&
-      this.holdsForItem.every(
-        (h) => String((h as any)?.groupedWorkId ?? '').trim() === key
-      )
+      this.holdsForItem.length &&
+      this.holdsForItem.every((h) => h.groupedWorkId === key)
     )
       return;
-
-    if (this.holdRefreshBusy) return;
     this.holdRefreshBusy = true;
-
     this.holds
       .fetchActiveHolds()
       .pipe(finalize(() => (this.holdRefreshBusy = false)))
       .subscribe({
         next: (list) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          const matches = (list ?? []).filter(
-            (h) => String((h as any)?.groupedWorkId ?? '').trim() === key
-          );
-          this.holdsForItem = matches;
-
-          if (!matches.length) {
-            this.hold = null;
+          if (this.destroyed || !this.auth.isActiveProfileSession(session))
             return;
-          }
-
-          const currentId = Number((this.hold as any)?.id ?? 0) || 0;
-          const keepCurrent = currentId
-            ? matches.find(
-                (h) => (Number((h as any)?.id ?? 0) || 0) === currentId
-              ) ?? null
-            : null;
-          this.hold = keepCurrent ?? matches[0];
+          this.selectHoldsForItem(list, key);
         },
         error: () => {},
       });
   }
 
-  private async refreshHoldForThisItemFromFreshFetch(): Promise<boolean> {
-    const accountId = this.auth.snapshot().activeAccountId;
-    const key = (this.hit?.key ?? '').toString().trim();
-    if (!key || this.holdRefreshBusy) return false;
+  private selectHoldsForItem(list: AspenHold[], key: string) {
+    const id = holdId(this.hold);
+    this.holdsForItem = list.filter((h) => h.groupedWorkId?.trim() === key);
+    this.hold =
+      (id ? this.holdsForItem.find((h) => holdId(h) === id) : null) ??
+      this.holdsForItem[0] ??
+      null;
+  }
 
+  private async refreshHoldForThisItemFromFreshFetch() {
+    const session = this.auth.captureActiveProfileSession();
+    const key = this.hit?.key?.trim();
+    if (!session || !key || this.holdRefreshBusy) return;
     this.holdRefreshBusy = true;
     try {
       const list = await lastValueFrom(this.holds.fetchFreshActiveHolds());
-      if (this.auth.snapshot().activeAccountId !== accountId) return false;
-      const matches = (list ?? []).filter(
-        (h) => String((h as any)?.groupedWorkId ?? '').trim() === key
-      );
-      this.holdsForItem = matches;
-
-      if (!matches.length) {
-        this.hold = null;
-        return false;
-      }
-
-      const currentId =
-        Number((this.hold as any)?.cancelId ?? (this.hold as any)?.id ?? 0) ||
-        0;
-      const keepCurrent = currentId
-        ? matches.find(
-            (h) =>
-              (Number((h as any)?.cancelId ?? (h as any)?.id ?? 0) || 0) ===
-              currentId
-          ) ?? null
-        : null;
-      this.hold = keepCurrent ?? matches[0];
-      return true;
+      if (!this.destroyed && this.auth.isActiveProfileSession(session))
+        this.selectHoldsForItem(list, key);
     } catch {
-      return false;
+      // Keep the visible state when we cannot verify it.
     } finally {
       this.holdRefreshBusy = false;
     }
   }
 
-  private refreshCheckoutForThisItem(force = false) {
-    const accountId = this.auth.snapshot().activeAccountId;
-    const key = (this.hit?.key ?? '').toString().trim();
-    if (!key) return;
-
-    if (
-      !force &&
-      this.checkout &&
-      String((this.checkout as any)?.groupedWorkId ?? '').trim() === key
-    )
-      return;
-
-    if (this.checkoutRefreshBusy) return;
+  private refreshCheckoutForThisItem() {
+    const session = this.auth.captureActiveProfileSession();
+    const key = this.hit?.key?.trim();
+    if (!session || !key || this.checkoutRefreshBusy) return;
     this.checkoutRefreshBusy = true;
-
-    this.checkouts
-      .fetchActiveCheckouts()
-      .pipe(finalize(() => (this.checkoutRefreshBusy = false)))
-      .subscribe({
-        next: (list) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          const found =
-            (list ?? []).find(
-              (c) => String((c as any)?.groupedWorkId ?? '').trim() === key
-            ) ?? null;
-
-          if (found) this.checkout = found;
-          else if (force) this.checkout = null;
-        },
-        error: () => {},
-      });
+    // A checkout passed from the list is already visible. Only a successful network
+    // response can establish that this specific physical copy is no longer out.
+    let selected = this.checkout && checkoutKey(this.checkout);
+    const request = selected
+      ? this.checkouts.fetchFreshActiveCheckouts(true)
+      : this.checkouts.fetchActiveCheckouts();
+    request.pipe(finalize(() => (this.checkoutRefreshBusy = false))).subscribe({
+      next: (list) => {
+        if (this.destroyed || !this.auth.isActiveProfileSession(session))
+          return;
+        this.checkout =
+          list.find((c) =>
+            selected
+              ? checkoutKey(c) === selected
+              : c.groupedWorkId?.trim() === key
+          ) ?? null;
+        if (this.checkout) selected = checkoutKey(this.checkout);
+      },
+      error: () => {},
+    });
   }
 
   private extractHoldFromHit(
@@ -2783,10 +2576,10 @@ export class ItemDetailComponent implements OnInit, OnDestroy {
 
   private dismissPayload(): any {
     const payload: any = {};
-    if (this.needsHoldsRefresh) {
+    if (this.holdChanges.length || this.reloadHolds || this.holdActionBusy) {
       payload.refreshHolds = true;
-      payload.groupedWorkId = (this.hit?.key ?? '').toString().trim();
-      payload.holdsForItem = [...(this.holdsForItem ?? [])];
+      payload.holdChanges = [...this.holdChanges];
+      payload.reloadHolds = this.reloadHolds || this.holdActionBusy;
     }
     if (this.needsCheckoutsRefresh) {
       payload.refreshCheckouts = true;

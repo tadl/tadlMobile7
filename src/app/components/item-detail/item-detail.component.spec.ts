@@ -79,6 +79,8 @@ describe('ItemDetailComponent format details', () => {
         { provide: ItemService, useValue: items },
         { provide: AuthService, useValue: {
           snapshot: () => anonymous,
+          captureActiveProfileSession: () => null,
+          isActiveProfileSession: () => false,
           authState: () => of(anonymous),
         } },
         { provide: HoldsService, useValue: { fetchActiveHolds: () => of([]) } },

@@ -1,4 +1,9 @@
-import { Component, inject, ChangeDetectionStrategy } from '@angular/core';
+import {
+  Component,
+  inject,
+  ChangeDetectionStrategy,
+  OnDestroy,
+} from '@angular/core';
 import { CommonModule } from '@angular/common';
 import {
   IonicModule,
@@ -6,12 +11,26 @@ import {
   ActionSheetController,
   type ActionSheetButton,
 } from '@ionic/angular/lazy';
-import { finalize, Subscription } from 'rxjs';
+import { finalize, Subscription, type Observable } from 'rxjs';
 
-import { Globals } from '../../globals';
+import { Globals, type AspenPickupLocationOption } from '../../globals';
 import { ToastService } from '../../services/toast.service';
-import { AuthService } from '../../services/auth.service';
-import { HoldsService, AspenHold } from '../../services/holds.service';
+import {
+  AuthService,
+  type ActiveProfileSession,
+} from '../../services/auth.service';
+import {
+  HoldsService,
+  type AspenHold,
+  type HoldTarget,
+  type HoldAction,
+  type HoldChange,
+  holdId,
+  applyHoldChange,
+  pickupUpdate,
+  canManageHold,
+  holdDisplayState,
+} from '../../services/holds.service';
 import { ItemDetailComponent } from '../../components/item-detail/item-detail.component';
 import { AspenSearchHit } from '../../services/search.service';
 import { MelcatManageModalComponent } from '../../components/melcat-manage-modal/melcat-manage-modal.component';
@@ -25,7 +44,7 @@ import { FormatFamilyService } from '../../services/format-family.service';
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [CommonModule, IonicModule],
 })
-export class HoldsPage {
+export class HoldsPage implements OnDestroy {
   globals = inject(Globals);
   private toast = inject(ToastService);
   private auth = inject(AuthService);
@@ -34,17 +53,23 @@ export class HoldsPage {
   private actionSheet = inject(ActionSheetController);
   private formatFamily = inject(FormatFamilyService);
   private refreshSubscription?: Subscription;
-  private displayedAccountId: string | null = null;
+  private displayedSession: ActiveProfileSession | null = null;
+  private holdOperations = new Subscription();
 
   loading = false;
   hydratedFromCache = false;
-  private holdActionBusyKeys = new Set<string>();
+  private holdActionBusyKeys = new Set<number>();
   readonly melcatPlaceholderImage = 'assets/images/melcat-logo-square.png';
   query = '';
 
   // We’re only showing ILS holds here (per your direction)
   ilsReady: AspenHold[] = [];
   ilsNotReady: AspenHold[] = [];
+
+  ngOnDestroy() {
+    this.refreshSubscription?.unsubscribe();
+    this.holdOperations.unsubscribe();
+  }
 
   async ionViewWillEnter() {
     await this.loadCacheThenRefresh();
@@ -56,7 +81,8 @@ export class HoldsPage {
 
   async loadCacheThenRefresh() {
     const snap = this.auth.snapshot();
-    this.prepareAccount(snap.activeAccountId);
+    const session = this.auth.captureActiveProfileSession();
+    this.prepareAccount(session);
     if (!snap.isLoggedIn || !snap.activeAccountId) {
       this.ilsReady = [];
       this.ilsNotReady = [];
@@ -65,7 +91,7 @@ export class HoldsPage {
 
     try {
       const cached = await this.holds.getCachedHolds(snap.activeAccountId);
-      if (this.auth.snapshot().activeAccountId !== snap.activeAccountId) return;
+      if (!this.auth.isActiveProfileSession(session)) return;
       if (cached?.holds?.length) {
         this.hydratedFromCache = true;
         this.partitionIlsHolds(cached.holds);
@@ -73,7 +99,7 @@ export class HoldsPage {
         this.hydratedFromCache = false;
       }
     } catch {
-      if (this.auth.snapshot().activeAccountId !== snap.activeAccountId) return;
+      if (!this.auth.isActiveProfileSession(session)) return;
       this.hydratedFromCache = false;
     }
 
@@ -81,9 +107,10 @@ export class HoldsPage {
     this.refresh();
   }
 
-  refresh(ev?: any, opts?: { suppressErrorToast?: boolean }) {
+  refresh(ev?: any, opts?: { suppressErrorToast?: boolean; force?: boolean }) {
     const snap = this.auth.snapshot();
-    this.prepareAccount(snap.activeAccountId);
+    const session = this.auth.captureActiveProfileSession();
+    this.prepareAccount(session);
     if (this.loading) {
       ev?.target?.complete?.();
       return;
@@ -96,9 +123,10 @@ export class HoldsPage {
 
     this.loading = true;
 
-    const holds$ = ev
-      ? this.holds.fetchFreshActiveHolds(true)
-      : this.holds.fetchActiveHolds();
+    const holds$ =
+      ev || opts?.force
+        ? this.holds.fetchFreshActiveHolds(true)
+        : this.holds.fetchActiveHolds();
 
     this.refreshSubscription = holds$
       .pipe(
@@ -109,8 +137,7 @@ export class HoldsPage {
       )
       .subscribe({
         next: async (allHolds) => {
-          if (this.auth.snapshot().activeAccountId !== snap.activeAccountId)
-            return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           const ilsOnly = (allHolds ?? []).filter(
             (h) => h?.type === 'ils' || h?.source === 'ils'
           );
@@ -124,8 +151,7 @@ export class HoldsPage {
           }
         },
         error: () => {
-          if (this.auth.snapshot().activeAccountId !== snap.activeAccountId)
-            return;
+          if (!this.auth.isActiveProfileSession(session)) return;
           if (!opts?.suppressErrorToast) {
             this.toast.presentToast('Could not refresh holds.');
           }
@@ -133,10 +159,12 @@ export class HoldsPage {
       });
   }
 
-  private prepareAccount(accountId: string | null) {
-    if (this.displayedAccountId === accountId) return;
+  private prepareAccount(session: ActiveProfileSession | null) {
+    if (this.auth.isActiveProfileSession(this.displayedSession)) return;
     this.refreshSubscription?.unsubscribe();
-    this.displayedAccountId = accountId;
+    this.holdOperations.unsubscribe();
+    this.holdOperations = new Subscription();
+    this.displayedSession = session;
     this.ilsReady = [];
     this.ilsNotReady = [];
     this.hydratedFromCache = false;
@@ -148,7 +176,7 @@ export class HoldsPage {
     const notReady: AspenHold[] = [];
 
     for (const h of holds ?? []) {
-      if (this.holdDisplayState(h) === 'ready') ready.push(h);
+      if (holdDisplayState(h) === 'ready') ready.push(h);
       else notReady.push(h);
     }
 
@@ -162,8 +190,8 @@ export class HoldsPage {
     });
 
     notReady.sort((a, b) => {
-      const aFrozen = this.holdDisplayState(a) === 'frozen';
-      const bFrozen = this.holdDisplayState(b) === 'frozen';
+      const aFrozen = holdDisplayState(a) === 'frozen';
+      const bFrozen = holdDisplayState(b) === 'frozen';
       if (aFrozen !== bFrozen) return aFrozen ? 1 : -1;
 
       const byPlaced =
@@ -259,7 +287,7 @@ export class HoldsPage {
   }
 
   holdStatus(h: AspenHold): string {
-    switch (this.holdDisplayState(h)) {
+    switch (holdDisplayState(h)) {
       case 'ready':
         return 'Ready for pickup';
       case 'frozen':
@@ -270,7 +298,7 @@ export class HoldsPage {
   }
 
   holdStatusClass(h: AspenHold): string {
-    switch (this.holdDisplayState(h)) {
+    switch (holdDisplayState(h)) {
       case 'ready':
         return 'status-ready';
       case 'frozen':
@@ -281,14 +309,7 @@ export class HoldsPage {
   }
 
   holdIsFrozen(h: AspenHold): boolean {
-    return this.holdDisplayState(h) === 'frozen';
-  }
-
-  holdCanFreeze(h: AspenHold): boolean {
-    if (!h || this.holdIsReady(h)) return false;
-    if (h?.canFreeze === true) return true;
-    if (h?.freezable === true) return true;
-    return (h?.allowFreezeHolds ?? '').toString().trim() === '1';
+    return holdDisplayState(h) === 'frozen';
   }
 
   readyPickupDeadline(h: AspenHold): string {
@@ -307,8 +328,20 @@ export class HoldsPage {
     return !h?.coverUrl && this.isMelcatHold(h);
   }
 
+  private actionSession(): ActiveProfileSession | null {
+    if (
+      this.displayedSession &&
+      !this.auth.isActiveProfileSession(this.displayedSession)
+    ) {
+      this.refresh();
+      return null;
+    }
+    return this.auth.captureActiveProfileSession();
+  }
+
   async openHold(h: AspenHold) {
-    const accountId = this.auth.snapshot().activeAccountId;
+    const session = this.actionSession();
+    if (!session) return;
     if (this.isMelcatHold(h)) {
       await this.openMelcatManager('hold', h);
       return;
@@ -337,28 +370,29 @@ export class HoldsPage {
 
     const m = await this.modal.create({
       component: ItemDetailComponent,
-      componentProps: { hit },
+      componentProps: { hit, circulationSession: session },
     });
 
+    if (!this.auth.isActiveProfileSession(session)) {
+      m.remove();
+      return;
+    }
     this.globals.modal_open = true;
-
-    // IMPORTANT: react to changes from the modal
-    m.onDidDismiss().then((res) => {
-      if (this.auth.snapshot().activeAccountId !== accountId) return;
-      const data = res?.data;
-      if (data?.refreshHolds) {
-        const groupedWorkId = (data?.groupedWorkId ?? '').toString().trim();
-        const updatedHoldsForItem = Array.isArray(data?.holdsForItem)
-          ? (data.holdsForItem as AspenHold[])
-          : null;
-
-        if (groupedWorkId && updatedHoldsForItem) {
-          this.applyItemHoldMutation(groupedWorkId, updatedHoldsForItem);
-        } else {
-          this.partitionIlsHolds([...this.ilsReady, ...this.ilsNotReady]);
-        }
+    m.onDidDismiss().then(({ data }) => {
+      if (!this.auth.isActiveProfileSession(session) || !data?.refreshHolds)
+        return;
+      // Details may have been opened with just one row. Only apply explicit changes.
+      const changes: HoldChange[] = data.holdChanges ?? [];
+      if (changes.length) {
+        const rows = changes.reduce(applyHoldChange, [
+          ...this.ilsReady,
+          ...this.ilsNotReady,
+        ]);
+        this.partitionIlsHolds(rows);
         void this.persistLocalHolds();
       }
+      if (!changes.length || data.reloadHolds)
+        this.refresh(undefined, { force: true });
     });
 
     await m.present();
@@ -385,309 +419,230 @@ export class HoldsPage {
       return;
     }
 
-    const frozen = this.holdIsFrozen(h);
+    const session = this.actionSession();
+    if (!session) return;
+    const id = holdId(h);
     const buttons: ActionSheetButton[] = [];
-
-    if (!this.holdIsReady(h)) {
-      if (frozen || this.holdCanFreeze(h)) {
+    if (id) {
+      const target = { session, id };
+      const action = this.holdIsFrozen(h) ? 'thaw' : 'freeze';
+      if (canManageHold(h, action)) {
         buttons.push({
-          text: frozen ? 'Thaw hold' : 'Freeze hold',
-          handler: () => this.toggleHoldFrozen(h),
+          text: action === 'thaw' ? 'Thaw hold' : 'Freeze hold',
+          handler: () => this.toggleHoldFrozen(target, action),
         });
       }
-      buttons.push({
-        text: 'Change pickup location',
-        handler: () => this.changePickupLocation(h),
-      });
+      if (canManageHold(h, 'pickup')) {
+        buttons.push({
+          text: 'Change pickup location',
+          handler: () => this.changePickupLocation(target),
+        });
+      }
+      if (canManageHold(h, 'cancel')) {
+        buttons.push({
+          text: 'Cancel Hold',
+          role: 'destructive',
+          handler: () => {
+            // Wait for the first sheet to dismiss before presenting the next one.
+            setTimeout(() => void this.confirmCancelHold(target), 0);
+          },
+        });
+      }
     }
-
     buttons.push(
       {
-        text: 'Cancel Hold',
-        role: 'destructive',
+        text: 'View details',
         handler: () => {
-          // Presenting a second action sheet directly from this handler can be
-          // swallowed while the first sheet is dismissing on some platforms.
-          setTimeout(() => void this.confirmCancelHold(h), 0);
+          if (!this.auth.isActiveProfileSession(session)) return;
+          const current = id ? this.findHold(id) : h;
+          if (current) void this.openHold(current);
         },
       },
-      {
-        text: 'View details',
-        handler: () => this.openHold(h),
-      },
-      {
-        text: 'Close',
-        role: 'cancel',
-      }
+      { text: 'Close', role: 'cancel' }
     );
-
     const sheet = await this.actionSheet.create({
       header: this.holdTitle(h),
       buttons,
     });
-
-    await sheet.present();
+    if (this.auth.isActiveProfileSession(session)) await sheet.present();
   }
 
-  private toggleHoldFrozen(h: AspenHold) {
-    const accountId = this.auth.snapshot().activeAccountId;
-    if (this.isHoldActionBusy(h)) return;
-    if (this.holdIsReady(h)) return;
-    if (!this.holdIsFrozen(h) && !this.holdCanFreeze(h)) return;
-
-    const key = this.holdActionKey(h);
-    if (!key) return;
-    this.holdActionBusyKeys.add(key);
-
-    const wasFrozen = this.holdIsFrozen(h);
-    const targetFrozen = !wasFrozen;
-    const op$ = wasFrozen ? this.holds.thawHold(h) : this.holds.freezeHold(h);
-    op$.subscribe({
-      next: (res) => {
-        if (this.auth.snapshot().activeAccountId !== accountId) {
-          this.holdActionBusyKeys.delete(key);
-          return;
-        }
-        if (!res?.success) {
-          this.holdActionBusyKeys.delete(key);
-          this.toast.presentToast(
-            wasFrozen ? 'Could not thaw hold.' : 'Could not freeze hold.'
-          );
-          return;
-        }
-
-        this.holdActionBusyKeys.delete(key);
-        this.applyHoldFrozenState(h, targetFrozen);
-
-        const title = this.holdTitle(h);
-        this.toast.presentToast(
-          targetFrozen ? `Hold frozen: ${title}` : `Hold thawed: ${title}`
-        );
-      },
-      error: () => {
-        if (this.auth.snapshot().activeAccountId !== accountId) {
-          this.holdActionBusyKeys.delete(key);
-          return;
-        }
-        this.reconcileHoldToggleAfterUnknownError(h, targetFrozen, key);
-      },
-    });
+  private findHold(id: number): AspenHold | undefined {
+    return (
+      this.ilsReady.find((h) => holdId(h) === id) ??
+      this.ilsNotReady.find((h) => holdId(h) === id)
+    );
   }
 
-  private reconcileHoldToggleAfterUnknownError(
-    h: AspenHold,
-    targetFrozen: boolean,
-    key: string
-  ) {
-    const accountId = this.auth.snapshot().activeAccountId;
-    this.holds.verifyHoldFrozenStateAfterDelay(h, targetFrozen).subscribe({
-      next: (verified) => {
-        if (this.auth.snapshot().activeAccountId !== accountId) return;
-        if (verified) {
-          this.applyHoldFrozenState(verified, targetFrozen);
-          const title = this.holdTitle(verified);
-          this.toast.presentToast(
-            targetFrozen ? `Hold frozen: ${title}` : `Hold thawed: ${title}`
-          );
-          return;
-        }
-
-        this.toast.presentToast(
-          targetFrozen ? 'Could not freeze hold.' : 'Could not thaw hold.'
-        );
-      },
-      error: () => {
-        if (this.auth.snapshot().activeAccountId !== accountId) return;
-        this.toast.presentToast(
-          targetFrozen ? 'Could not freeze hold.' : 'Could not thaw hold.'
-        );
-      },
-      complete: () => this.holdActionBusyKeys.delete(key),
-    });
-  }
-
-  private async changePickupLocation(h: AspenHold) {
-    if (this.isHoldActionBusy(h)) return;
-    if (this.holdIsReady(h)) return;
-
-    const holdId = Number((h as any)?.cancelId ?? (h as any)?.id ?? 0) || 0;
-    if (!holdId) {
-      this.toast.presentToast('This hold is missing a hold id.');
-      return;
-    }
-
-    const currentCode = ((h as any)?.currentPickupId ?? '').toString().trim();
-    const currentName = (
-      (h as any)?.pickupLocationName ??
-      (h as any)?.currentPickupName ??
-      ''
+  private resolveAction(
+    target: HoldTarget,
+    action: HoldAction
+  ): AspenHold | null {
+    if (
+      !this.auth.isActiveProfileSession(target.session) ||
+      this.holdOperations.closed ||
+      this.holdActionBusyKeys.has(target.id)
     )
-      .toString()
-      .trim();
+      return null;
+    const hold = this.findHold(target.id);
+    if (hold && canManageHold(hold, action)) return hold;
+    this.toast.presentToast(
+      'This hold has changed. Please check its current status.'
+    );
+    this.refresh(undefined, { force: true });
+    return null;
+  }
+
+  private runHoldAction<T>(
+    target: HoldTarget,
+    request: Observable<T>,
+    failure: string,
+    next: (value: T) => void
+  ) {
+    const { id, session } = target;
+    this.holdActionBusyKeys.add(id);
+    this.holdOperations.add(
+      request
+        .pipe(finalize(() => this.holdActionBusyKeys.delete(id)))
+        .subscribe({
+          next: (value) => {
+            if (this.auth.isActiveProfileSession(session)) next(value);
+          },
+          error: () => {
+            if (this.auth.isActiveProfileSession(session))
+              this.toast.presentToast(failure);
+          },
+        })
+    );
+  }
+
+  private applyChange(change: HoldChange) {
+    this.partitionIlsHolds(
+      applyHoldChange([...this.ilsReady, ...this.ilsNotReady], change)
+    );
+    void this.persistLocalHolds();
+  }
+
+  private toggleHoldFrozen(target: HoldTarget, action: 'freeze' | 'thaw') {
+    const hold = this.resolveAction(target, action);
+    if (!hold) return;
+    const frozen = action === 'freeze';
+    const failure = `Could not ${action} hold.`;
+    this.runHoldAction(
+      target,
+      this.holds.setHoldFrozen(hold, frozen),
+      failure,
+      (update) => {
+        if (!update) {
+          this.toast.presentToast(failure);
+          return;
+        }
+        this.applyChange({ id: target.id, update });
+        this.toast.presentToast(
+          `Hold ${frozen ? 'frozen' : 'thawed'}: ${this.holdTitle(hold)}`
+        );
+      }
+    );
+  }
+
+  private async changePickupLocation(target: HoldTarget) {
+    const hold = this.resolveAction(target, 'pickup');
+    if (!hold) return;
+    const currentName = hold.pickupLocationName ?? hold['currentPickupName'];
     const buttons: ActionSheetButton[] = this.globals.pickupLocations.map(
       (loc) => ({
-        text: loc.code === currentCode ? `${loc.name} (Current)` : loc.name,
-        handler: () =>
-          this.changePickupLocationNow(
-            h,
-            holdId,
-            this.globals.pickupAspenNewLocation(loc)
-          ),
+        text:
+          loc.code === hold['currentPickupId']
+            ? `${loc.name} (Current)`
+            : loc.name,
+        handler: () => this.changePickupLocationNow(target, loc),
       })
     );
     buttons.push({ text: 'Close', role: 'cancel' });
-
     const sheet = await this.actionSheet.create({
       header: 'Choose pickup location',
       subHeader: currentName ? `Currently: ${currentName}` : undefined,
       buttons,
     });
-
-    await sheet.present();
+    if (this.auth.isActiveProfileSession(target.session)) await sheet.present();
   }
 
   private changePickupLocationNow(
-    h: AspenHold,
-    holdId: number,
-    newLocation: string
+    target: HoldTarget,
+    loc: AspenPickupLocationOption
   ) {
-    const accountId = this.auth.snapshot().activeAccountId;
-    if (this.isHoldActionBusy(h)) return;
-
-    const key = this.holdActionKey(h);
-    if (!key) return;
-    this.holdActionBusyKeys.add(key);
-
-    const parsed = this.parseAspenNewLocation(newLocation);
-    this.holds
-      .changeHoldPickUpLocation(holdId, newLocation, null)
-      .pipe(finalize(() => this.holdActionBusyKeys.delete(key)))
-      .subscribe({
-        next: (res) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          if (!res?.success) {
-            this.toast.presentToast(
-              res?.message || 'Could not change pickup location.'
-            );
-            return;
-          }
-
-          if (parsed) {
-            (h as any).currentPickupId = parsed.code;
-            (h as any).currentPickupName =
-              this.globals.pickupNameForCode(parsed.code) ??
-              (h as any).currentPickupName;
-            (h as any).pickupLocationId = parsed.id;
-            (h as any).pickupLocationName =
-              this.globals.pickupNameForCode(parsed.code) ??
-              (h as any).pickupLocationName;
-          }
-
-          const title = this.holdTitle(h);
-          const pickupName = parsed
-            ? this.globals.pickupNameForCode(parsed.code)
-            : '';
-          this.toast.presentToast(
-            pickupName
-              ? `Pickup location updated for ${title}: ${pickupName}`
-              : `Pickup location updated: ${title}`
-          );
-          void this.persistLocalHolds();
-        },
-        error: () => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          this.toast.presentToast('Could not change pickup location.');
-        },
-      });
+    const hold = this.resolveAction(target, 'pickup');
+    if (!hold) return;
+    const failure = 'Could not change pickup location.';
+    const location = this.globals.pickupAspenNewLocation(loc);
+    this.runHoldAction(
+      target,
+      this.holds.changeHoldPickUpLocation(target.id, location, null),
+      failure,
+      (res) => {
+        if (!res.success) {
+          this.toast.presentToast(res.message || failure);
+          return;
+        }
+        this.applyChange({ id: target.id, update: pickupUpdate(loc) });
+        this.toast.presentToast(
+          `Pickup location updated for ${this.holdTitle(hold)}: ${loc.name}`
+        );
+      }
+    );
   }
 
-  private cancelHoldNow(h: AspenHold) {
-    const accountId = this.auth.snapshot().activeAccountId;
-    if (this.isHoldActionBusy(h)) return;
-
-    const key = this.holdActionKey(h);
-    if (!key) return;
-    this.holdActionBusyKeys.add(key);
-
-    this.holds
-      .cancelHold(h)
-      .pipe(finalize(() => this.holdActionBusyKeys.delete(key)))
-      .subscribe({
-        next: async (res) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          if (!res?.success) {
-            this.toast.presentToast(res?.message || 'Could not cancel hold.');
-            return;
-          }
-
-          const wasReady = this.holdIsReady(h);
-          this.removeHoldFromLists(h);
-          this.auth.adjustActiveProfileCounts({
-            holds: -1,
-            holdsReady: wasReady ? -1 : 0,
-            holdsRequested: wasReady ? 0 : -1,
-          });
-          this.toast.presentToast(`Hold cancelled: ${this.holdTitle(h)}`);
-
-          const snap = this.auth.snapshot();
-          if (snap.isLoggedIn && snap.activeAccountId) {
-            await this.persistLocalHolds();
-          }
-        },
-        error: () => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
-          this.toast.presentToast('Could not cancel hold.');
-        },
+  private cancelHoldNow(target: HoldTarget) {
+    const hold = this.resolveAction(target, 'cancel');
+    if (!hold) return;
+    const failure = 'Could not cancel hold.';
+    this.runHoldAction(target, this.holds.cancelHold(hold), failure, (res) => {
+      if (!res.success) {
+        this.toast.presentToast(res.message || failure);
+        return;
+      }
+      const wasReady = this.holdIsReady(hold);
+      this.applyChange({ id: target.id, update: null });
+      this.auth.adjustActiveProfileCounts({
+        holds: -1,
+        holdsReady: wasReady ? -1 : 0,
+        holdsRequested: wasReady ? 0 : -1,
       });
+      this.toast.presentToast(`Hold cancelled: ${this.holdTitle(hold)}`);
+    });
   }
 
-  private async confirmCancelHold(h: AspenHold) {
-    if (this.isHoldActionBusy(h)) return;
-
+  private async confirmCancelHold(target: HoldTarget) {
+    const hold = this.resolveAction(target, 'cancel');
+    if (!hold) return;
     const sheet = await this.actionSheet.create({
       header: 'Cancel hold?',
-      subHeader: this.holdTitle(h),
+      subHeader: this.holdTitle(hold),
       buttons: [
         {
           text: 'Cancel Hold',
           role: 'destructive',
-          handler: () => this.cancelHoldNow(h),
+          handler: () => this.cancelHoldNow(target),
         },
         { text: 'Keep Hold', role: 'cancel' },
       ],
     });
-
-    await sheet.present();
+    if (this.auth.isActiveProfileSession(target.session)) await sheet.present();
   }
 
   isHoldActionBusy(h: AspenHold): boolean {
-    const key = this.holdActionKey(h);
-    return !!key && this.holdActionBusyKeys.has(key);
+    const id = holdId(h);
+    return !!id && this.holdActionBusyKeys.has(id);
   }
 
   trackByHold(_idx: number, h: AspenHold) {
-    return (
-      (h as any)?.id ??
-      (h as any)?.recordId ??
-      (h as any)?.groupedWorkId ??
-      _idx
-    );
+    return holdId(h) ?? h.recordId ?? h.groupedWorkId ?? _idx;
   }
 
   get hasAnyData(): boolean {
     return (
       (this.ilsReady?.length ?? 0) > 0 || (this.ilsNotReady?.length ?? 0) > 0
     );
-  }
-
-  private holdActionKey(h: AspenHold): string {
-    const raw =
-      (h as any)?.id ??
-      (h as any)?.cancelId ??
-      (h as any)?.recordId ??
-      (h as any)?.groupedWorkId ??
-      '';
-    return String(raw).trim();
   }
 
   private isMelcatHold(h: AspenHold | null | undefined): boolean {
@@ -722,116 +677,25 @@ export class HoldsPage {
     return (raw ?? '').toString().trim();
   }
 
-  private parseAspenNewLocation(
-    s: string
-  ): { id: string; code: string } | null {
-    const raw = (s ?? '').trim();
-    if (!raw) return null;
-    const parts = raw.split('_');
-    if (parts.length < 2) return null;
-    const id = parts[0].trim();
-    const code = parts.slice(1).join('_').trim();
-    if (!id || !code) return null;
-    return { id, code };
-  }
-
-  private applyHoldFrozenState(hold: AspenHold, frozen: boolean) {
-    const key = this.holdActionKey(hold);
-    const match = this.findHoldByKey(key);
-    if (!match) return;
-
-    (match as any).frozen = frozen;
-    (match as any).statusMessage = frozen ? 'Frozen' : 'Pending';
-    (match as any).status = frozen ? 'Frozen' : 'Pending';
-
-    this.partitionIlsHolds([...this.ilsReady, ...this.ilsNotReady]);
-    void this.persistLocalHolds();
-  }
-
-  private removeHoldFromLists(hold: AspenHold) {
-    const key = this.holdActionKey(hold);
-    this.ilsReady = this.ilsReady.filter((h) => this.holdActionKey(h) !== key);
-    this.ilsNotReady = this.ilsNotReady.filter(
-      (h) => this.holdActionKey(h) !== key
-    );
-  }
-
-  private findHoldByKey(key: string): AspenHold | null {
-    if (!key) return null;
-    return (
-      this.ilsReady.find((h) => this.holdActionKey(h) === key) ??
-      this.ilsNotReady.find((h) => this.holdActionKey(h) === key) ??
-      null
-    );
-  }
-
   private async persistLocalHolds() {
     const snap = this.auth.snapshot();
     if (!snap.activeAccountId) return;
-    await this.holds.setCachedHolds(snap.activeAccountId, [
-      ...this.ilsReady,
-      ...this.ilsNotReady,
-    ]);
-  }
-
-  private holdDisplayState(h: AspenHold): 'ready' | 'active' | 'frozen' {
-    if (h?.available === true) return 'ready';
-
-    const statusBits = [
-      (h?.statusMessage ?? '').toString().toLowerCase(),
-      (h?.status ?? '').toString().toLowerCase(),
-    ]
-      .join(' ')
-      .trim();
-
-    if (
-      statusBits.includes('ready to pickup') ||
-      statusBits.includes('ready for pickup')
-    ) {
-      return 'ready';
-    }
-
-    if ((h as any)?.frozen === true) return 'frozen';
-    if (
-      statusBits.includes('frozen') ||
-      statusBits.includes('suspend') ||
-      statusBits.includes('suspended')
-    ) {
-      return 'frozen';
-    }
-
-    return 'active';
+    await this.holds
+      .setCachedHolds(snap.activeAccountId, [
+        ...this.ilsReady,
+        ...this.ilsNotReady,
+      ])
+      .catch(() => {});
   }
 
   private holdIsReady(h: AspenHold): boolean {
-    return this.holdDisplayState(h) === 'ready';
-  }
-
-  private applyItemHoldMutation(
-    groupedWorkId: string,
-    nextForItem: AspenHold[]
-  ) {
-    const key = (groupedWorkId ?? '').toString().trim();
-    if (!key) return;
-
-    const existing = [...this.ilsReady, ...this.ilsNotReady].filter(
-      (h) =>
-        String((h as any)?.groupedWorkId ?? '')
-          .toString()
-          .trim() !== key
-    );
-
-    const incomingIls = (nextForItem ?? []).filter(
-      (h) => h?.type === 'ils' || h?.source === 'ils'
-    );
-
-    this.partitionIlsHolds([...existing, ...incomingIls]);
+    return holdDisplayState(h) === 'ready';
   }
 
   private syncProfileHoldCountsFromList(holds: AspenHold[]) {
     const total = (holds ?? []).length;
     const ready = (holds ?? []).filter(
-      (h) => this.holdDisplayState(h) === 'ready'
+      (h) => holdDisplayState(h) === 'ready'
     ).length;
     const requested = Math.max(0, total - ready);
 

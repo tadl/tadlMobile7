@@ -53,7 +53,14 @@ describe('Item detail reading-list actions', () => {
     sheets.create.and.resolveTo(jasmine.createSpyObj<HTMLIonActionSheetElement>('Sheet', ['present', 'dismiss']));
     toast = jasmine.createSpy('presentToast');
     TestBed.configureTestingModule({ providers: [
-      { provide: AuthService, useValue: { snapshot: () => auth.value, authState: () => auth.asObservable() } },
+      { provide: AuthService, useValue: {
+        snapshot: () => auth.value,
+        authState: () => auth.asObservable(),
+        captureActiveProfileSession: () => auth.value.activeAccountId
+          ? { accountId: auth.value.activeAccountId, revision: 1 } : null,
+        isActiveProfileSession: (session: { accountId: string; revision: number } | null) =>
+          !!session && session.accountId === auth.value.activeAccountId && session.revision === 1,
+      } },
       { provide: ListsService, useValue: lists },
       { provide: ListLookupService, useValue: lookup },
       { provide: Globals, useValue: {} },

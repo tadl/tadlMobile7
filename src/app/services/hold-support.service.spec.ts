@@ -59,7 +59,13 @@ describe('Default hold pickup', () => {
     actionSheet = jasmine.createSpyObj<ActionSheetController>('ActionSheetController', ['create']);
     actionSheet.create.and.resolveTo({ present: () => Promise.resolve() } as unknown as HTMLIonActionSheetElement);
     TestBed.configureTestingModule({ providers: [
-      { provide: AuthService, useValue: { snapshot: () => snapshot } },
+      { provide: AuthService, useValue: {
+        snapshot: () => snapshot,
+        captureActiveProfileSession: () => snapshot.activeAccountId
+          ? { accountId: snapshot.activeAccountId, revision: 1 } : null,
+        isActiveProfileSession: (session: { accountId: string; revision: number } | null) =>
+          !!session && session.accountId === snapshot.activeAccountId && session.revision === 1,
+      } },
       { provide: AccountPreferencesService, useValue: prefs },
       { provide: AccountStoreService, useValue: accounts },
       { provide: HoldsService, useValue: {} },

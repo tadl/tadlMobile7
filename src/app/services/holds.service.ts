@@ -3,6 +3,8 @@ import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
 import {
   Observable,
+  catchError,
+  of,
   map,
   switchMap,
   from,
@@ -15,8 +17,8 @@ import {
   timer,
 } from 'rxjs';
 
-import { Globals } from '../globals';
-import { AuthService } from './auth.service';
+import { Globals, type AspenPickupLocationOption } from '../globals';
+import { AuthService, type ActiveProfileSession } from './auth.service';
 import { AccountStoreService } from './account-store.service';
 import { AppCacheService } from './app-cache.service';
 import { DiscoveryUrlService } from './discovery-url.service';
@@ -79,6 +81,71 @@ export interface AspenMutationResult {
   raw?: any;
 }
 
+/** The Evergreen hold identifier used for mutations, never a shared record/work ID. */
+export function holdId(hold?: AspenHold | null): number | null {
+  const id = Number(hold?.cancelId ?? hold?.id);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+export interface HoldChange {
+  id: number;
+  update: Partial<AspenHold> | null; // null means cancelled
+}
+
+export interface HoldTarget {
+  session: ActiveProfileSession;
+  id: number;
+}
+
+export function applyHoldChange(
+  rows: AspenHold[],
+  change: HoldChange
+): AspenHold[] {
+  if (!change.update) return rows.filter((h) => holdId(h) !== change.id);
+  return rows.map((h) =>
+    holdId(h) === change.id ? { ...h, ...change.update } : h
+  );
+}
+
+export function pickupUpdate(
+  location: AspenPickupLocationOption
+): Partial<AspenHold> {
+  return {
+    currentPickupId: location.code,
+    currentPickupName: location.name,
+    pickupLocationId: String(location.id),
+    pickupLocationName: location.name,
+  };
+}
+
+export function holdDisplayState(h: AspenHold): 'ready' | 'active' | 'frozen' {
+  const status = `${h.statusMessage ?? ''} ${h.status ?? ''}`;
+  if (
+    h.available === true ||
+    (/\bready\b/i.test(status) && !/\bnot ready\b/i.test(status))
+  )
+    return 'ready';
+  if (h.frozen ?? /frozen|suspend/i.test(status)) return 'frozen';
+  return 'active';
+}
+
+export type HoldAction = 'freeze' | 'thaw' | 'pickup' | 'cancel';
+
+export function canManageHold(h: AspenHold, action: HoldAction): boolean {
+  if (!holdId(h) || !(Number(h.recordId) > 0)) return false;
+  if (action === 'cancel') return h.cancelable !== false;
+  const state = holdDisplayState(h);
+  if (state === 'ready') return false;
+  if (action === 'pickup') return true;
+  if (action === 'thaw') return state === 'frozen';
+  return (
+    state === 'active' &&
+    (h.canFreeze === true ||
+      h.freezable === true ||
+      String(h.allowFreezeHolds).trim() === '1')
+  );
+}
+
 const PREF_HOLDS_CACHE_PREFIX = 'accounts:holds:'; // + accountId
 const SUSPICIOUS_EMPTY_HOLDS_CACHE_THRESHOLD = 10;
 const SUSPICIOUS_EMPTY_HOLDS_RETRY_DELAY_MS = 750;
@@ -138,16 +205,18 @@ export class HoldsService {
       filter((v): v is AspenHold[] => Array.isArray(v))
     );
 
-    const accountId = snap.activeAccountId;
-    let network$ = this.activeFetches.get(accountId);
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) return from([[]]);
+    const sessionKey = `${session.revision}:${session.accountId}`;
+    let network$ = this.activeFetches.get(sessionKey);
     if (!network$) {
       network$ = this.fetchHoldsNetwork(snap, cacheKey).pipe(
         finalize(() => {
-          this.activeFetches.delete(accountId);
+          this.activeFetches.delete(sessionKey);
         }),
         shareReplay({ bufferSize: 1, refCount: true })
       );
-      this.activeFetches.set(accountId, network$);
+      this.activeFetches.set(sessionKey, network$);
     }
 
     return concat(cached$, network$);
@@ -164,41 +233,37 @@ export class HoldsService {
   }
 
   async removeCachedHold(hold: AspenHold): Promise<void> {
-    const cacheKey = this.activeHoldsCacheKey();
-    if (!cacheKey) return;
-
-    const existing = await this.cache.read<AspenHold[]>(cacheKey);
-    const current = Array.isArray(existing) ? existing : [];
-    const next = current.filter(
-      (candidate) => !this.holdMatches(candidate, hold)
-    );
-    await this.cache.write(
-      cacheKey,
-      next.map((hold) => this.normalizeHold(hold))
+    const session = this.auth.captureActiveProfileSession();
+    const id = holdId(hold);
+    if (!id || !session) return;
+    const cached = await this.getCachedHolds(session.accountId);
+    if (!cached || !this.auth.isActiveProfileSession(session)) return;
+    await this.setCachedHolds(
+      session.accountId,
+      cached.holds.filter((candidate) => holdId(candidate) !== id)
     );
   }
 
   async upsertCachedHold(hold: AspenHold): Promise<void> {
-    const cacheKey = this.activeHoldsCacheKey();
-    if (!cacheKey) return;
-
-    const existing = await this.cache.read<AspenHold[]>(cacheKey);
-    const current = Array.isArray(existing) ? existing : [];
-    let matched = false;
-    const next = current.map((candidate) => {
-      if (!this.holdMatches(candidate, hold)) return candidate;
-      matched = true;
-      return this.normalizeHold({
-        ...(candidate as any),
-        ...(hold as any),
-      } as AspenHold);
-    });
-
-    if (!matched) next.unshift(this.normalizeHold(hold));
-    await this.cache.write(
-      cacheKey,
-      next.map((candidate) => this.normalizeHold(candidate))
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) return;
+    const cached = await this.getCachedHolds(session.accountId);
+    if (!this.auth.isActiveProfileSession(session)) return;
+    const current = [...(cached?.holds ?? [])];
+    const id = holdId(hold);
+    const index = current.findIndex((candidate) =>
+      id
+        ? holdId(candidate) === id
+        : !holdId(candidate) &&
+          !!hold.recordId &&
+          !!hold.groupedWorkId &&
+          candidate.recordId === hold.recordId &&
+          candidate.groupedWorkId === hold.groupedWorkId
     );
+    // A just-placed hold may not have an ID yet. It must never replace a real hold.
+    if (index === -1) current.unshift(hold);
+    else current[index] = { ...current[index], ...hold };
+    await this.setCachedHolds(session.accountId, current);
   }
 
   private normalizeHoldCollection(input: any): AspenHold[] {
@@ -287,8 +352,8 @@ export class HoldsService {
     hold: AspenHold,
     selectedReactivationDate?: Date | string | null
   ): Observable<AspenMutationResult> {
-    const holdId = this.pickHoldIdForFreeze(hold);
-    if (!holdId) return throwError(() => new Error('missing_hold_id'));
+    const id = holdId(hold);
+    if (!id) return throwError(() => new Error('missing_hold_id'));
     const recordId = this.pickRecordId(hold);
     if (!recordId) return throwError(() => new Error('missing_record_id'));
 
@@ -299,7 +364,7 @@ export class HoldsService {
       itemSource: string;
       reactivationDate?: string;
     } = {
-      holdId: String(holdId),
+      holdId: String(id),
       recordId: String(recordId),
       itemSource: this.pickItemSource(hold),
     };
@@ -307,6 +372,9 @@ export class HoldsService {
     const reactivationDate = this.computeReactivationDate(
       selectedReactivationDate
     );
+    if (selectedReactivationDate != null && !reactivationDate) {
+      return throwError(() => new Error('invalid_reactivation_date'));
+    }
     if (reactivationDate) {
       payload.reactivationDate = reactivationDate;
     }
@@ -323,16 +391,36 @@ export class HoldsService {
   }
 
   thawHold(hold: AspenHold): Observable<AspenMutationResult> {
-    const holdId = this.pickHoldIdForFreeze(hold);
-    if (!holdId) return throwError(() => new Error('missing_hold_id'));
+    const id = holdId(hold);
+    if (!id) return throwError(() => new Error('missing_hold_id'));
     const recordId = this.pickRecordId(hold);
     if (!recordId) return throwError(() => new Error('missing_record_id'));
 
     return this.callUserApiMutation('activateHold', {
-      holdId: String(holdId),
+      holdId: String(id),
       recordId: String(recordId),
       itemSource: this.pickItemSource(hold),
     });
+  }
+
+  /** Retry only the read after an ambiguous transport error, never the mutation. */
+  setHoldFrozen(
+    hold: AspenHold,
+    frozen: boolean
+  ): Observable<Partial<AspenHold> | null> {
+    const session = this.auth.captureActiveProfileSession();
+    const request = frozen ? this.freezeHold(hold) : this.thawHold(hold);
+    const status = frozen ? 'Frozen' : 'Pending';
+    return request.pipe(
+      map((result) =>
+        result.success ? { frozen, status, statusMessage: status } : null
+      ),
+      catchError(() =>
+        this.auth.isActiveProfileSession(session)
+          ? this.verifyHoldFrozenStateAfterDelay(hold, frozen)
+          : of(null)
+      )
+    );
   }
 
   verifyHoldFrozenStateAfterDelay(
@@ -340,18 +428,34 @@ export class HoldsService {
     expectedFrozen: boolean,
     delayMs = HOLD_MUTATION_VERIFY_DELAY_MS
   ): Observable<AspenHold | null> {
+    const session = this.auth.captureActiveProfileSession();
+    const id = holdId(hold);
+    if (!session || !id) return of(null);
     return timer(delayMs).pipe(
-      switchMap(() => this.fetchFreshActiveHolds(true)),
+      switchMap(() =>
+        this.auth.isActiveProfileSession(session)
+          ? this.fetchFreshActiveHolds(true)
+          : of([] as AspenHold[])
+      ),
       map((holds) => {
-        const match = this.findMatchingHold(holds ?? [], hold);
+        if (!this.auth.isActiveProfileSession(session)) return null;
+        const match = holds.find((candidate) => holdId(candidate) === id);
         if (!match) return null;
-        return this.holdLooksFrozen(match) === expectedFrozen ? match : null;
+        const status = `${match.statusMessage ?? ''} ${match.status ?? ''}`;
+        const frozen =
+          match.frozen ??
+          (/frozen|suspend/i.test(status)
+            ? true
+            : /active|pending|ready/i.test(status)
+            ? false
+            : undefined);
+        return frozen === expectedFrozen ? match : null;
       })
     );
   }
 
   cancelHold(hold: AspenHold): Observable<AspenMutationResult> {
-    const cancelId = this.pickCancelId(hold);
+    const cancelId = holdId(hold);
     if (!cancelId) return throwError(() => new Error('missing_cancel_id'));
     const recordId = this.pickRecordId(hold);
     if (!recordId) return throwError(() => new Error('missing_record_id'));
@@ -374,7 +478,8 @@ export class HoldsService {
     newLocation: string,
     newSublocation: string | null
   ): Observable<AspenMutationResult> {
-    if (!holdId) return throwError(() => new Error('missing_hold_id'));
+    if (!Number.isSafeInteger(holdId) || holdId <= 0)
+      return throwError(() => new Error('missing_hold_id'));
     const loc = (newLocation ?? '').trim();
     if (!loc) return throwError(() => new Error('missing_new_location'));
 
@@ -413,6 +518,8 @@ export class HoldsService {
     cacheKey: string,
     refreshHolds = true
   ): Observable<AspenHold[]> {
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) return throwError(() => new Error('not_logged_in'));
     return from(
       Promise.all([
         this.preferences.getCachedToken(snap.activeAccountId!),
@@ -426,7 +533,13 @@ export class HoldsService {
         const cachedHolds = Array.isArray(cached) ? cached : [];
 
         return this.userApiQueue.run(snap.activeAccountId, () =>
-          this.requestPatronHolds(snap, token, password, refreshHolds).pipe(
+          this.requestPatronHolds(
+            session,
+            snap,
+            token,
+            password,
+            refreshHolds
+          ).pipe(
             switchMap((r) => {
               const holds = this.holdsFromResponse(r);
               if (!this.isSuspiciousEmptyHolds(holds, cachedHolds))
@@ -434,17 +547,13 @@ export class HoldsService {
 
               return timer(SUSPICIOUS_EMPTY_HOLDS_RETRY_DELAY_MS).pipe(
                 switchMap(() =>
-                  this.requestPatronHolds(snap, token, password, true)
+                  this.requestPatronHolds(session, snap, token, password, true)
                 ),
-                map((retryResponse) => {
-                  const retryHolds = this.holdsFromResponse(retryResponse);
-                  return this.isSuspiciousEmptyHolds(retryHolds, cachedHolds)
-                    ? cachedHolds
-                    : retryHolds;
-                })
+                map((retryResponse) => this.holdsFromResponse(retryResponse))
               );
             }),
             tap((holds) => {
+              if (!this.auth.isActiveProfileSession(session)) return;
               this.cache.write(cacheKey, holds).catch(() => {});
             })
           )
@@ -454,11 +563,14 @@ export class HoldsService {
   }
 
   private requestPatronHolds(
+    session: ActiveProfileSession,
     snap: ReturnType<AuthService['snapshot']>,
     token: string | null,
     password: string | null,
     refreshHolds = true
   ): Observable<PatronHoldsResponse> {
+    if (!this.auth.isActiveProfileSession(session))
+      return throwError(() => new Error('session_changed'));
     let params = new HttpParams().set('method', 'getPatronHolds');
     if (refreshHolds) params = params.set('refreshHolds', 'true');
 
@@ -475,21 +587,31 @@ export class HoldsService {
       })
       .pipe(
         map((raw) => (raw?.result ?? raw) as PatronHoldsResponse),
-        tap((result) => this.persistReturnedHelperToken(snap, result))
+        tap((result) => this.persistReturnedHelperToken(session, result))
       );
   }
 
   private holdsFromResponse(r: PatronHoldsResponse): AspenHold[] {
     const available = r?.holds?.available;
     const unavailable = r?.holds?.unavailable;
-    if (r?.success !== true || !available || typeof available !== 'object' ||
-      !unavailable || typeof unavailable !== 'object') {
-      throw new Error(typeof r?.message === 'string' ? r.message : 'Could not refresh holds.');
+    if (
+      r?.success !== true ||
+      !available ||
+      typeof available !== 'object' ||
+      !unavailable ||
+      typeof unavailable !== 'object'
+    ) {
+      throw new Error(
+        typeof r?.message === 'string' ? r.message : 'Could not refresh holds.'
+      );
     }
     const all = [
       ...this.normalizeHoldCollection(available),
       ...this.normalizeHoldCollection(unavailable),
     ];
+    if (all.some((h) => !h?.type && !h?.source)) {
+      throw new Error('Malformed hold collection.');
+    }
     return all
       .filter((h) => h?.type === 'ils' || h?.source === 'ils')
       .map((hold) => this.normalizeHold(hold));
@@ -505,43 +627,6 @@ export class HoldsService {
     );
   }
 
-  private findMatchingHold(
-    holds: AspenHold[],
-    target: AspenHold
-  ): AspenHold | null {
-    const targetKeys = this.holdMatchKeys(target);
-    return (
-      (holds ?? []).find((hold) => {
-        const keys = this.holdMatchKeys(hold);
-        return keys.some((key) => targetKeys.includes(key));
-      }) ?? null
-    );
-  }
-
-  private holdMatchKeys(hold: AspenHold): string[] {
-    const keys = [
-      (hold as any)?.cancelId ? `cancel:${(hold as any).cancelId}` : '',
-      (hold as any)?.id ? `id:${(hold as any).id}` : '',
-      (hold as any)?.recordId ? `record:${(hold as any).recordId}` : '',
-      (hold as any)?.groupedWorkId
-        ? `grouped:${(hold as any).groupedWorkId}`
-        : '',
-    ];
-    return keys.map((key) => key.toString().trim()).filter(Boolean);
-  }
-
-  private holdLooksFrozen(hold: AspenHold): boolean {
-    if ((hold as any)?.frozen === true) return true;
-    const status = `${hold?.statusMessage ?? ''} ${
-      hold?.status ?? ''
-    }`.toLowerCase();
-    return (
-      status.includes('frozen') ||
-      status.includes('suspend') ||
-      status.includes('suspended')
-    );
-  }
-
   // ---------- Core mutation plumbing ----------
 
   private callUserApiMutation(
@@ -549,7 +634,13 @@ export class HoldsService {
     extraParams: Record<string, string>
   ): Observable<AspenMutationResult> {
     const snap = this.auth.snapshot();
-    if (!snap.isLoggedIn || !snap.activeAccountId || !snap.activeAccountMeta) {
+    const session = this.auth.captureActiveProfileSession();
+    if (
+      !session ||
+      !snap.isLoggedIn ||
+      !snap.activeAccountId ||
+      !snap.activeAccountMeta
+    ) {
       return throwError(() => new Error('not_logged_in'));
     }
 
@@ -577,8 +668,10 @@ export class HoldsService {
           'Content-Type': 'application/x-www-form-urlencoded',
         });
 
-        return this.userApiQueue.run(snap.activeAccountId, () =>
-          this.http
+        return this.userApiQueue.run(snap.activeAccountId, () => {
+          if (!this.auth.isActiveProfileSession(session))
+            return throwError(() => new Error('session_changed'));
+          return this.http
             .post<any>(
               `${this.globals.aspen_api_base}/UserAPI`,
               body.toString(),
@@ -586,7 +679,7 @@ export class HoldsService {
             )
             .pipe(
               map((raw) => raw?.result ?? raw),
-              tap((r) => this.persistReturnedHelperToken(snap, r)),
+              tap((r) => this.persistReturnedHelperToken(session, r)),
               map((r: any) => {
                 const success = r?.success === true;
                 return {
@@ -597,8 +690,8 @@ export class HoldsService {
                   raw: r,
                 } satisfies AspenMutationResult;
               })
-            )
-        );
+            );
+        });
       })
     );
   }
@@ -616,15 +709,15 @@ export class HoldsService {
   }
 
   private persistReturnedHelperToken(
-    snap: ReturnType<AuthService['snapshot']>,
+    session: ActiveProfileSession,
     result: any
   ): void {
     const token = (result?.helperToken ?? result?.token ?? '')
       .toString()
       .trim();
-    if (!token || !snap.activeAccountId) return;
+    if (!token || !this.auth.isActiveProfileSession(session)) return;
     this.preferences
-      .persistTokenForAccount(snap.activeAccountId, token)
+      .persistTokenForAccount(session.accountId, token)
       .catch(() => {});
   }
 
@@ -670,67 +763,24 @@ export class HoldsService {
     return s || 'ils';
   }
 
-  private pickCancelId(hold: AspenHold): number | null {
-    const n = Number((hold as any)?.cancelId ?? (hold as any)?.id);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  }
-
-  private pickHoldIdForFreeze(hold: AspenHold): number | null {
-    const n = Number((hold as any)?.cancelId ?? (hold as any)?.id);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  }
-
-  private activeHoldsCacheKey(): string | null {
-    const snap = this.auth.snapshot();
-    const accountId = (snap.activeAccountId ?? '').toString().trim();
-    return accountId ? PREF_HOLDS_CACHE_PREFIX + accountId : null;
-  }
-
-  private holdMatches(
-    a: AspenHold | null | undefined,
-    b: AspenHold | null | undefined
-  ): boolean {
-    if (!a || !b) return false;
-    const aCancelId = this.pickCancelId(a);
-    const bCancelId = this.pickCancelId(b);
-    if (aCancelId && bCancelId) return aCancelId === bCancelId;
-
-    const aId = this.pickHoldIdForFreeze(a);
-    const bId = this.pickHoldIdForFreeze(b);
-    if (aId && bId) return aId === bId;
-
-    const aRecordId = this.pickRecordId(a);
-    const bRecordId = this.pickRecordId(b);
-    const aGrouped = ((a as any)?.groupedWorkId ?? '').toString().trim();
-    const bGrouped = ((b as any)?.groupedWorkId ?? '').toString().trim();
-    return (
-      !!aRecordId &&
-      !!bRecordId &&
-      aRecordId === bRecordId &&
-      !!aGrouped &&
-      aGrouped === bGrouped
-    );
-  }
-
-  /**
-   * If selected is null/undefined => return null so we OMIT reactivationDate.
-   * If selected is provided => return YYYY-MM-DD.
-   */
+  /** Date-only values are calendar dates, independent of the device time zone. */
   private computeReactivationDate(
     selected: Date | string | null | undefined
   ): string | null {
-    if (selected === null || selected === undefined) return null;
-
-    let d: Date | null = null;
-    if (selected instanceof Date) d = selected;
-    else if (typeof selected === 'string' && selected.trim()) {
-      const parsed = new Date(selected);
-      if (!Number.isNaN(parsed.getTime())) d = parsed;
+    if (selected == null) return null;
+    if (selected instanceof Date) {
+      return Number.isFinite(selected.getTime())
+        ? this.formatYmd(selected)
+        : null;
     }
 
-    if (!d) return null;
-
-    return this.formatYmd(d);
+    const date = selected.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+    const parsed = new Date(`${date}T00:00:00Z`);
+    return Number.isFinite(parsed.getTime()) &&
+      parsed.toISOString().slice(0, 10) === date
+      ? date
+      : null;
   }
 
   private formatYmd(dt: Date): string {

@@ -17,7 +17,7 @@ import {
 import { Preferences } from '@capacitor/preferences';
 
 import { Globals } from '../globals';
-import { AuthService } from './auth.service';
+import { AuthService, type ActiveProfileSession } from './auth.service';
 import { AccountStoreService } from './account-store.service';
 import { AppCacheService } from './app-cache.service';
 import { DiscoveryUrlService } from './discovery-url.service';
@@ -64,6 +64,20 @@ export interface AspenCheckout {
   [k: string]: any;
 }
 
+/** Use the same physical identifier at confirmation, dispatch and refresh. */
+function checkoutIdentity(checkout: AspenCheckout) {
+  if (checkout.itemId && checkout.itemId > 0)
+    return { kind: 'item', value: String(checkout.itemId) };
+  const barcode = String(checkout.barcode ?? '').trim();
+  if (barcode) return { kind: 'barcode', value: barcode };
+  return checkout.id > 0 ? { kind: 'id', value: String(checkout.id) } : null;
+}
+
+export function checkoutKey(checkout: AspenCheckout): string {
+  const id = checkoutIdentity(checkout);
+  return id ? `${id.kind}:${id.value}` : '';
+}
+
 export interface AspenMutationResult {
   success: boolean;
   title?: string;
@@ -87,7 +101,10 @@ export class CheckoutsService {
   private preferences = inject(AccountPreferencesService);
 
   private sessionId: string | null = null;
-  private readonly activeFetches = new Map<string, Observable<AspenCheckout[]>>();
+  private readonly activeFetches = new Map<
+    string,
+    Observable<AspenCheckout[]>
+  >();
 
   /**
    * POST /API/UserAPI?method=getPatronCheckedOutItems
@@ -104,16 +121,18 @@ export class CheckoutsService {
       filter((v): v is AspenCheckout[] => Array.isArray(v))
     );
 
-    const accountId = snap.activeAccountId;
-    let network$ = this.activeFetches.get(accountId);
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) return from([[]]);
+    const sessionKey = `${session.revision}:${session.accountId}`;
+    let network$ = this.activeFetches.get(sessionKey);
     if (!network$) {
       network$ = this.fetchCheckoutsNetwork(snap, cacheKey).pipe(
         finalize(() => {
-          this.activeFetches.delete(accountId);
+          this.activeFetches.delete(sessionKey);
         }),
         shareReplay({ bufferSize: 1, refCount: true })
       );
-      this.activeFetches.set(accountId, network$);
+      this.activeFetches.set(sessionKey, network$);
     }
 
     return concat(cached$, network$);
@@ -136,6 +155,8 @@ export class CheckoutsService {
     cacheKey: string,
     refreshCheckouts = false
   ): Observable<AspenCheckout[]> {
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) return throwError(() => new Error('not_logged_in'));
     return from(
       Promise.all([
         this.preferences.getCachedToken(snap.activeAccountId!),
@@ -150,6 +171,7 @@ export class CheckoutsService {
 
         return this.userApiQueue.run(snap.activeAccountId, () =>
           this.requestPatronCheckouts(
+            session,
             snap,
             token,
             password,
@@ -162,21 +184,21 @@ export class CheckoutsService {
 
               return timer(SUSPICIOUS_EMPTY_CHECKOUTS_RETRY_DELAY_MS).pipe(
                 switchMap(() =>
-                  this.requestPatronCheckouts(snap, token, password, true)
-                ),
-                map((retryResponse) => {
-                  const retryCheckouts =
-                    this.checkoutsFromResponse(retryResponse);
-                  return this.isSuspiciousEmptyCheckouts(
-                    retryCheckouts,
-                    cachedCheckouts
+                  this.requestPatronCheckouts(
+                    session,
+                    snap,
+                    token,
+                    password,
+                    true
                   )
-                    ? cachedCheckouts
-                    : retryCheckouts;
-                })
+                ),
+                map((retryResponse) =>
+                  this.checkoutsFromResponse(retryResponse)
+                )
               );
             }),
             tap((list) => {
+              if (!this.auth.isActiveProfileSession(session)) return;
               this.cache.write(cacheKey, list).catch(() => {});
             })
           )
@@ -186,11 +208,14 @@ export class CheckoutsService {
   }
 
   private requestPatronCheckouts(
+    session: ActiveProfileSession,
     snap: ReturnType<AuthService['snapshot']>,
     token: string | null,
     password: string | null,
     refreshCheckouts = false
   ): Observable<any> {
+    if (!this.auth.isActiveProfileSession(session))
+      return throwError(() => new Error('session_changed'));
     let params = new HttpParams().set('method', 'getPatronCheckedOutItems');
     if (refreshCheckouts) params = params.set('refreshCheckouts', 'true');
 
@@ -207,15 +232,22 @@ export class CheckoutsService {
       })
       .pipe(
         map((raw) => raw?.result ?? raw),
-        tap((result) => this.persistReturnedHelperToken(snap, result))
+        tap((result) => this.persistReturnedHelperToken(session, result))
       );
   }
 
   private checkoutsFromResponse(r: any): AspenCheckout[] {
     if (r?.success !== true || !Array.isArray(r?.checkedOutItems)) {
-      throw new Error(typeof r?.message === 'string' ? r.message : 'Could not refresh checkouts.');
+      throw new Error(
+        typeof r?.message === 'string'
+          ? r.message
+          : 'Could not refresh checkouts.'
+      );
     }
     const list = r.checkedOutItems as AspenCheckout[];
+    if (list.some((c) => !c?.type && !c?.source)) {
+      throw new Error('Malformed checkout collection.');
+    }
     return list
       .filter((c) => c?.type === 'ils' || c?.source === 'ils')
       .map((checkout) => this.normalizeCheckout(checkout));
@@ -240,7 +272,7 @@ export class CheckoutsService {
    */
   renewCheckout(checkout: AspenCheckout): Observable<AspenMutationResult> {
     const recordId = this.pickRecordId(checkout);
-    const barcode = this.pickItemBarcode(checkout);
+    const barcode = checkoutIdentity(checkout)?.value;
 
     if (!barcode) return throwError(() => new Error('missing_barcode'));
 
@@ -264,7 +296,13 @@ export class CheckoutsService {
     options?: { includeSessionId?: boolean; includeUserId?: boolean }
   ): Observable<AspenMutationResult> {
     const snap = this.auth.snapshot();
-    if (!snap.isLoggedIn || !snap.activeAccountId || !snap.activeAccountMeta) {
+    const session = this.auth.captureActiveProfileSession();
+    if (
+      !session ||
+      !snap.isLoggedIn ||
+      !snap.activeAccountId ||
+      !snap.activeAccountMeta
+    ) {
       return throwError(() => new Error('not_logged_in'));
     }
 
@@ -300,8 +338,10 @@ export class CheckoutsService {
               'Content-Type': 'application/x-www-form-urlencoded',
             });
 
-            return this.userApiQueue.run(snap.activeAccountId, () =>
-              this.http
+            return this.userApiQueue.run(snap.activeAccountId, () => {
+              if (!this.auth.isActiveProfileSession(session))
+                return throwError(() => new Error('session_changed'));
+              return this.http
                 .post<any>(
                   `${this.globals.aspen_api_base}/UserAPI`,
                   body.toString(),
@@ -309,7 +349,7 @@ export class CheckoutsService {
                 )
                 .pipe(
                   map((raw) => raw?.result ?? raw),
-                  tap((r) => this.persistReturnedHelperToken(snap, r)),
+                  tap((r) => this.persistReturnedHelperToken(session, r)),
                   map((r: any) => {
                     const success = r?.success === true;
                     return {
@@ -324,8 +364,8 @@ export class CheckoutsService {
                       raw: r,
                     } satisfies AspenMutationResult;
                   })
-                )
-            );
+                );
+            });
           })
         );
       })
@@ -345,15 +385,15 @@ export class CheckoutsService {
   }
 
   private persistReturnedHelperToken(
-    snap: ReturnType<AuthService['snapshot']>,
+    session: ActiveProfileSession,
     result: any
   ): void {
     const token = (result?.helperToken ?? result?.token ?? '')
       .toString()
       .trim();
-    if (!token || !snap.activeAccountId) return;
+    if (!token || !this.auth.isActiveProfileSession(session)) return;
     this.preferences
-      .persistTokenForAccount(snap.activeAccountId, token)
+      .persistTokenForAccount(session.accountId, token)
       .catch(() => {});
   }
 
@@ -456,19 +496,6 @@ export class CheckoutsService {
       if (s) return s;
     }
     return null;
-  }
-
-  private pickItemBarcode(checkout: AspenCheckout): string {
-    const candidates = [
-      (checkout as any)?.itemId,
-      (checkout as any)?.barcode,
-      (checkout as any)?.id,
-    ];
-    for (const v of candidates) {
-      const s = (v ?? '').toString().trim();
-      if (s) return s;
-    }
-    return '';
   }
 
   private pickItemSource(checkout: AspenCheckout): string {

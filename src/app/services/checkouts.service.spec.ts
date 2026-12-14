@@ -1,4 +1,9 @@
-import { TestBed, fakeAsync, flushMicrotasks } from '@angular/core/testing';
+import {
+  TestBed,
+  fakeAsync,
+  flushMicrotasks,
+  tick,
+} from '@angular/core/testing';
 import { provideHttpClient, withXhr } from '@angular/common/http';
 import {
   HttpTestingController,
@@ -31,7 +36,9 @@ describe('CheckoutsService response and account safety', () => {
     title: 'Synthetic checkout',
   };
 
+  let revision: number;
   beforeEach(() => {
+    revision = 1;
     snapshot = {
       isLoggedIn: true,
       activeAccountId: 'synthetic-account',
@@ -56,7 +63,22 @@ describe('CheckoutsService response and account safety', () => {
           provide: Globals,
           useValue: { aspen_api_base: 'https://api.example.org/API' },
         },
-        { provide: AuthService, useValue: { snapshot: () => snapshot } },
+        {
+          provide: AuthService,
+          useValue: {
+            snapshot: () => snapshot,
+            captureActiveProfileSession: () =>
+              snapshot.activeAccountId
+                ? { accountId: snapshot.activeAccountId, revision: revision }
+                : null,
+            isActiveProfileSession: (
+              session: { accountId: string; revision: number } | null
+            ) =>
+              !!session &&
+              session.accountId === snapshot.activeAccountId &&
+              session.revision === revision,
+          },
+        },
         {
           provide: AccountStoreService,
           useValue: {
@@ -150,6 +172,88 @@ describe('CheckoutsService response and account safety', () => {
     }));
   }
 
+  for (const count of [9, 10, 11]) {
+    it(`accepts confirmed empty collections with ${count} cached checkouts`, fakeAsync(() => {
+      cache.read.and.resolveTo(Array(count).fill(checkout));
+      const received: AspenCheckout[][] = [];
+      service.fetchActiveCheckouts().subscribe((rows) => received.push(rows));
+      flushMicrotasks();
+      const empty = { result: { success: true, checkedOutItems: [] } };
+      http
+        .expectOne(
+          (req) => req.params.get('method') === 'getPatronCheckedOutItems'
+        )
+        .flush(empty);
+      if (count >= 10) {
+        expect(cache.write).not.toHaveBeenCalled();
+        tick(750);
+        http
+          .expectOne((req) => req.params.get('refreshCheckouts') === 'true')
+          .flush(empty);
+      }
+      flushMicrotasks();
+      expect(received.map((rows) => rows.length)).toEqual([count, 0]);
+      expect(cache.write).toHaveBeenCalledOnceWith(
+        'checkouts:synthetic-account',
+        []
+      );
+    }));
+  }
+
+  it('refuses to treat malformed checkout rows as an empty collection', fakeAsync(() => {
+    const error = jasmine.createSpy();
+    service.fetchFreshActiveCheckouts().subscribe({ error });
+    flushMicrotasks();
+    http
+      .expectOne(
+        (req) => req.params.get('method') === 'getPatronCheckedOutItems'
+      )
+      .flush({ result: { success: true, checkedOutItems: [{}] } });
+    expect(error).toHaveBeenCalled();
+    expect(cache.write).not.toHaveBeenCalled();
+  }));
+
+  it('preserves a large cached list if the second read is malformed', fakeAsync(() => {
+    cache.read.and.resolveTo(Array(10).fill(checkout));
+    const error = jasmine.createSpy('error');
+    service.fetchFreshActiveCheckouts(true).subscribe({ error });
+    flushMicrotasks();
+    http
+      .expectOne(
+        (req) => req.params.get('method') === 'getPatronCheckedOutItems'
+      )
+      .flush({ result: { success: true, checkedOutItems: [] } });
+    tick(750);
+    http
+      .expectOne((req) => req.params.get('refreshCheckouts') === 'true')
+      .flush({ result: { success: true } });
+    flushMicrotasks();
+    expect(error).toHaveBeenCalled();
+    expect(cache.write).not.toHaveBeenCalled();
+  }));
+
+  it('does not restore tokens or lists from a previous login', fakeAsync(() => {
+    const preferences = TestBed.inject(AccountPreferencesService);
+    preferences.persistTokenForAccount = jasmine.createSpy().and.resolveTo();
+    service.fetchFreshActiveCheckouts(true).subscribe();
+    flushMicrotasks();
+    revision++;
+    http
+      .expectOne(
+        (req) => req.params.get('method') === 'getPatronCheckedOutItems'
+      )
+      .flush({
+        result: {
+          success: true,
+          helperToken: 'synthetic-helper-token',
+          checkedOutItems: [],
+        },
+      });
+    flushMicrotasks();
+    expect(preferences.persistTokenForAccount).not.toHaveBeenCalled();
+    expect(cache.write).not.toHaveBeenCalled();
+  }));
+
   it('keeps in-flight checkout requests separate when the active account changes', fakeAsync(() => {
     const first: AspenCheckout[][] = [];
     const second: AspenCheckout[][] = [];
@@ -193,7 +297,7 @@ describe('CheckoutsService response and account safety', () => {
       'checkouts:synthetic-other-account',
       second[0]
     );
-    expect(cache.write).toHaveBeenCalledWith(
+    expect(cache.write).not.toHaveBeenCalledWith(
       'checkouts:synthetic-account',
       first[0]
     );

@@ -248,7 +248,7 @@
     <ion-card-content>
       @if (hasMultipleHoldsForItem()) {
       <div class="hold-multi-list">
-        @for (h of holdsForItem; track h.id) {
+        @for (h of holdsForItem; track h.cancelId ?? h.id) {
         <div class="hold-entry">
           <div class="hold-entry-format">{{ holdFormatText(h) }}</div>
           @if (holdPositionText(h)) {

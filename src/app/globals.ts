@@ -52,6 +52,7 @@ export class Globals {
   public update_version: string = '20261116';
   public build_num: string = '01';
 
+  readonly appActive = signal(true);
   public device_info: any;
   public system_color: any = window.matchMedia('(prefers-color-scheme: dark)');
   public theme_mode: ThemeMode = 'system';

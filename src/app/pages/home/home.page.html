@@ -64,6 +64,10 @@
     </ion-card>
   }
 
+  @if (homeVisible() && globals.appActive()) {
+    <app-home-special />
+  }
+
   <ion-card class="search-card">
     <ion-card-content class="search-card-content">
       <form (ngSubmit)="submitSearch()">

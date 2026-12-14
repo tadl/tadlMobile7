@@ -143,6 +143,7 @@ export class AppComponent implements OnInit {
 
         await this.safeBootStep('registerAppStateChange', async () => {
           App.addListener('appStateChange', ({ isActive }) => {
+            this.globals.appActive.set(isActive);
             if (!isActive) return;
             this.handleAppResume();
           });

@@ -1,0 +1,51 @@
+@if (blocks$ | async; as blocks) {
+  @if (blocks.length) {
+    <ion-card class="home-special-card">
+      <ion-card-content>
+        @for (block of blocks; track block) {
+          @switch (block.type) {
+            @case ('heading') {
+              <h2>{{ block.text }}</h2>
+            }
+            @case ('text') {
+              <p>{{ block.text }}</p>
+            }
+            @case ('button') {
+              <ion-button expand="block" (click)="globals.open_page(block.href)">
+                {{ block.text }}
+              </ion-button>
+            }
+            @case ('image') {
+              @if (block.href; as href) {
+                <button type="button" class="image-link" (click)="globals.open_page(href)">
+                  <img [src]="block.src" [alt]="block.alt" referrerpolicy="no-referrer" />
+                </button>
+              } @else {
+                <img [src]="block.src" [alt]="block.alt" referrerpolicy="no-referrer" />
+              }
+            }
+            @case ('audio') {
+              <audio #player controls preload="none" [src]="block.src"
+                [attr.aria-label]="block.label || 'Library audio'"></audio>
+            }
+            @case ('video') {
+              <video #player controls playsinline preload="none" [src]="block.src"
+                [attr.poster]="block.poster" [attr.aria-label]="block.label || 'Library video'"></video>
+            }
+            @case ('youtube') {
+              <div class="youtube">
+                <iframe [src]="block.playerUrl" [title]="block.label || 'YouTube video'"
+                  sandbox="allow-scripts allow-same-origin allow-presentation"
+                  allow="encrypted-media; fullscreen; picture-in-picture"
+                  referrerpolicy="no-referrer" allowfullscreen></iframe>
+                <ion-button fill="clear" expand="block" (click)="globals.open_page(block.watchUrl)">
+                  Open on YouTube
+                </ion-button>
+              </div>
+            }
+          }
+        }
+      </ion-card-content>
+    </ion-card>
+  }
+}

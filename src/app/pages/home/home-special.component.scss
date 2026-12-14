@@ -1,0 +1,70 @@
+:host {
+  display: contents;
+}
+
+ion-card {
+  margin-top: 0;
+  color: var(--ion-text-color);
+}
+
+ion-card-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+
+h2, p {
+  margin: 0;
+  line-height: 1.4;
+}
+
+h2 {
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+
+p {
+  font-size: 1rem;
+}
+
+ion-button {
+  margin: 0;
+  min-height: 44px;
+  height: auto;
+  white-space: normal;
+  --padding-top: 10px;
+  --padding-bottom: 10px;
+}
+
+.image-link {
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.image-link:focus-visible {
+  outline: 2px solid var(--ion-color-primary);
+  outline-offset: 3px;
+}
+
+img, video, audio, iframe {
+  display: block;
+  width: 100%;
+  border-radius: var(--app-radius-md);
+}
+
+img {
+  max-height: 40vh;
+  object-fit: contain;
+}
+
+video, iframe {
+  aspect-ratio: 16 / 9;
+  background: #000;
+  border: 0;
+}
+
+iframe {
+  min-height: 200px;
+}

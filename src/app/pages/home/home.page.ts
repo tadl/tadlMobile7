@@ -1,4 +1,11 @@
-import { Component, OnDestroy, inject, ChangeDetectionStrategy } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  ChangeDetectorRef,
+  Component,
+  OnDestroy,
+  inject,
+  signal,
+} from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { IonicModule, ModalController } from '@ionic/angular/lazy';
 import { RouterModule } from '@angular/router';
@@ -18,6 +25,7 @@ import {
   type AppLocation,
   type AppLocationException,
 } from '../../services/locations.service';
+import { HomeSpecialComponent } from './home-special.component';
 import { ServiceAlertService } from '../../services/service-alert.service';
 
 type HomeClosureNotice = {
@@ -31,24 +39,36 @@ type HomeClosureNotice = {
   templateUrl: './home.page.html',
   styleUrls: ['./home.page.scss'],
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, IonicModule, RouterModule, FormsModule],
+  imports: [CommonModule, IonicModule, RouterModule, FormsModule, HomeSpecialComponent],
 })
 export class HomePage implements OnDestroy {
   globals = inject(Globals);
   auth = inject(AuthService);
   patron = inject(PatronService);
+  private readonly changeDetector = inject(ChangeDetectorRef);
   private router = inject(Router);
   private modal = inject(ModalController);
   private toast = inject(ToastService);
   private locationsService = inject(LocationsService);
   serviceAlerts = inject(ServiceAlertService);
 
+  readonly homeVisible = signal(false);
   homeQuery = '';
   closureNotice: HomeClosureNotice | null = null;
   private closureNoticeRequest?: Subscription;
 
   ionViewDidEnter() {
+    // Wait for a completed transition. A cancelled swipe can preview Home
+    // without actually entering it.
+    this.homeVisible.set(true);
     this.loadClosureNotice();
+  }
+
+  ionViewWillLeave() {
+    this.homeVisible.set(false);
+    // Ionic detaches the leaving page before firing this hook. Apply the
+    // removal immediately so a hidden player can't continue playing.
+    this.changeDetector.detectChanges();
   }
 
   ngOnDestroy() {

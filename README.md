@@ -73,6 +73,21 @@ The current TADL providers are:
 
 The events service also supports The Events Calendar's WordPress REST response, and the newsletter service supports WordPress posts. This is used by the contract-library variants.
 
+## Home specials
+
+On every Home entry and foreground return, the app requests
+`https://feeds.tools.tadl.org/home_special.json?library=tadl` using the library
+code in `APP_PROFILE.locationsGroup`. This optional public request has no account
+parameters, loading indicator, or stored fallback. Empty, malformed, mismatched
+or unavailable feeds remove the card between Welcome and Search. Leaving Home
+cancels the request, stops media, and removes the YouTube frame.
+
+See the [TADLFeeds publishing guide](https://github.com/tadl/TADLFeeds/blob/main/docs/home-specials.md)
+for YAML examples. For device acceptance, publish a TADL test message and check
+the card while signed out and signed in. Test links in the in-app browser, media
+on tap, YouTube inline playback and its fallback, and backgrounding during
+playback. Clear the message, then revisit Home and verify Search moves back up.
+
 ## Runtime locations
 
 Startup loads the last valid cached configuration, then refreshes public

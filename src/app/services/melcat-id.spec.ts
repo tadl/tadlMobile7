@@ -1,3 +1,4 @@
+import { ChangeDetectorRef } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { Router } from '@angular/router';
 import { ActionSheetController, ModalController } from '@ionic/angular/lazy';
@@ -98,6 +99,7 @@ describe('MeLCat identity across account preference sync', () => {
       { provide: AccountStoreService, useValue: accounts },
       { provide: PatronService, useValue: patron },
       { provide: Globals, useValue: { modal_open: false } },
+      { provide: ChangeDetectorRef, useValue: jasmine.createSpyObj('ChangeDetectorRef', ['detectChanges']) },
       { provide: ModalController, useValue: modal },
       { provide: ToastService, useValue: toast },
       { provide: Router, useValue: {} },

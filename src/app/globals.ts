@@ -48,9 +48,9 @@ export class Globals {
   private link_mode_initialized = false;
 
   // ---- app identity / toggles ----
-  public app_version: string = '7.2.13';
-  public update_version: string = '20261116';
-  public build_num: string = '01';
+  public app_version: string = '7.2.14';
+  public update_version: string = '20261214';
+  public build_num: string = '00';
 
   readonly appActive = signal(true);
   public device_info: any;

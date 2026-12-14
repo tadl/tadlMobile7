@@ -60,6 +60,9 @@ const nativeInputs = {
     `app/src/androidTest/java/${ANDROID_APP_ID.replaceAll('.', '/')}/AppLaunchTest.java`,
   ],
   ios: [
+    // TADL uses UIApplicationDelegate for launch and incoming links.
+    'App/App/AppDelegate.swift',
+    'App/App/Info.plist',
     'App/App/PrivacyInfo.xcprivacy',
     'App/App.xcodeproj/project.pbxproj',
     'App/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved',
@@ -85,7 +88,10 @@ function stagePlatform(stage, platform) {
       writeFileSync(target, tracked.stdout);
     }
   }
-  if (platform === 'android') {
+  if (platform === 'ios') {
+    // Only discard the unused Capacitor template file in the staged copy.
+    rmSync(resolve(candidate, 'App/App/SceneDelegate.swift'), { force: true });
+  } else {
     rmSync(resolve(candidate, 'app/src/androidTest/java/com/getcapacitor/myapp/ExampleInstrumentedTest.java'), { force: true });
     if (existsSync(platform)) copyAndroidLocalFiles(resolve(platform), candidate);
   }

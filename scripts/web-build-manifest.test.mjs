@@ -244,6 +244,8 @@ const localAndroidFiles = [
 ];
 const nativeReleaseInputs = [
   'ios/App/App.xcodeproj/project.pbxproj',
+  'ios/App/App/AppDelegate.swift',
+  'ios/App/App/Info.plist',
   'ios/App/App/PrivacyInfo.xcprivacy',
   'ios/App/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved',
   'android/build.gradle',
@@ -261,6 +263,8 @@ function nativeFixture(t) {
   put(root, 'android/previous-project', 'original android');
   put(root, 'ios/previous-project', 'original ios');
   put(root, 'resources/example', 'synthetic resource');
+  put(root, 'template/ios/App/App/AppDelegate.swift', 'let delegate = SceneDelegate.self');
+  put(root, 'template/ios/App/App/SceneDelegate.swift', 'class SceneDelegate {}');
   put(root, 'template/ios/App/App/Info.plist', '<key>CFBundleDisplayName</key><string>Example</string>');
   put(root, 'template/android/app/build.gradle', 'namespace = "test"\napplicationId "test"\nversionCode 1\nversionName "1.0"\n');
   put(root, 'template/android/app/src/androidTest/java/com/getcapacitor/myapp/ExampleInstrumentedTest.java', 'starter test');
@@ -312,6 +316,18 @@ test('a retry never deletes recovery files from an older version of release prep
   const result = prep(root);
   assert.equal(result.status, 1);
   assert.equal(readFileSync(join(root, previous), 'utf8'), 'synthetic recovery file');
+});
+
+test('clean iOS preparation keeps TADL’s app delegate lifecycle with the matching project', t => {
+  const root = nativeFixture(t);
+  const result = prep(root);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const app = join(root, 'ios/App/App');
+  const project = readFileSync(join(root, 'ios/App/App.xcodeproj/project.pbxproj'), 'utf8');
+  assert.doesNotMatch(project, /SceneDelegate\.swift in Sources/);
+  assert.doesNotMatch(readFileSync(join(app, 'Info.plist'), 'utf8'), /UIApplicationSceneManifest/);
+  assert.doesNotMatch(readFileSync(join(app, 'AppDelegate.swift'), 'utf8'), /SceneDelegate\.self/);
+  assert.equal(existsSync(join(app, 'SceneDelegate.swift')), false);
 });
 
 test('clean preparation preserves local signing, platform privacy, launch tests and Gradle pins', t => {

@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8" ?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -23,10 +27,12 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
 
-                <data android:scheme="https" android:host="discover.tadl.org" android:pathPrefix="/GroupedWork/" />
-                <data android:scheme="https" android:host="discover.tadl.org" android:pathPrefix="/Record/" />
-                <data android:scheme="https" android:host="discover.tadl.org" android:pathPrefix="/Union/Search" />
-                <data android:scheme="https" android:host="discover.tadl.org" android:pathPrefix="/Search/" />
+                <data android:scheme="https" />
+                <data android:host="discover.tadl.org" />
+                <data android:pathPrefix="/GroupedWork/" />
+                <data android:pathPrefix="/Record/" />
+                <data android:pathPrefix="/Union/Search" />
+                <data android:pathPrefix="/Search/" />
             </intent-filter>
         </activity>
 
@@ -38,8 +44,4 @@
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
         </provider>
     </application>
-
-    <!-- Permissions -->
-
-    <uses-permission android:name="android.permission.INTERNET" />
 </manifest>

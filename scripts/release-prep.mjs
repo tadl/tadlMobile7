@@ -1,5 +1,8 @@
 #!/usr/bin/env node
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
+  readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { assertWebBuildCurrent } from './web-build-manifest.mjs';
@@ -11,14 +14,14 @@ const APP_TITLE = 'TADL Mobile';
 const DISCOVERY_HOST = 'discover.tadl.org';
 
 function fail(msg) {
-  console.error(`\n[release-prep] ${msg}`);
-  process.exit(1);
+  throw new Error(msg);
 }
 
-function run(cmd, args, env = {}) {
+function run(cmd, args, env = {}, cwd = process.cwd()) {
   const pretty = [cmd, ...args].join(' ');
   console.log(`[release-prep] $ ${pretty}`);
   const res = spawnSync(cmd, args, {
+    cwd,
     stdio: 'inherit',
     env: { ...process.env, ...env },
   });
@@ -45,41 +48,101 @@ function writeText(path, content) {
   writeFileSync(path, content, 'utf8');
 }
 
-function preserveFiles(paths) {
-  const preserved = [];
-  const preserveRoot = resolve('.release-prep-preserve');
-  rmSync(preserveRoot, { recursive: true, force: true });
+// Keep the checked-in project settings as the single source of truth for
+// privacy, signing, Gradle verification, app links and the launch test.
+const nativeInputs = {
+  android: [
+    'build.gradle',
+    'gradle/wrapper/gradle-wrapper.jar',
+    'gradle/wrapper/gradle-wrapper.properties',
+    'app/src/main/AndroidManifest.xml',
+    'app/src/main/res/xml/data_extraction_rules.xml',
+    `app/src/androidTest/java/${ANDROID_APP_ID.replaceAll('.', '/')}/AppLaunchTest.java`,
+  ],
+  ios: [
+    'App/App/PrivacyInfo.xcprivacy',
+    'App/App.xcodeproj/project.pbxproj',
+    'App/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved',
+  ],
+};
 
-  for (const relPath of paths) {
-    const absPath = resolve(relPath);
-    if (!existsSync(absPath)) continue;
-    const destPath = resolve(preserveRoot, relPath);
-    mkdirSync(dirname(destPath), { recursive: true });
-    copyFileSync(absPath, destPath);
-    preserved.push(relPath);
+function stagePlatform(stage, platform) {
+  run('npx', ['cap', 'add', platform], platformEnv(platform), stage);
+  const candidate = resolve(stage, platform);
+  const required = platform === 'android' ? 'app/build.gradle' : 'App/App/Info.plist';
+  if (!existsSync(resolve(candidate, required))) fail(`Incomplete Capacitor ${platform} template.`);
+
+  for (const file of nativeInputs[platform]) {
+    const relative = `${platform}/${file}`;
+    const target = resolve(stage, relative);
+    mkdirSync(dirname(target), { recursive: true });
+    if (existsSync(relative)) {
+      copyFileSync(relative, target);
+    } else {
+      // Support adding a missing platform directory from a source checkout.
+      const tracked = spawnSync('git', ['show', `HEAD:${relative}`]);
+      if (tracked.status !== 0) fail(`Missing native release input: ${relative}`);
+      writeFileSync(target, tracked.stdout);
+    }
   }
-
-  return {
-    root: preserveRoot,
-    files: preserved,
-  };
+  if (platform === 'android') {
+    rmSync(resolve(candidate, 'app/src/androidTest/java/com/getcapacitor/myapp/ExampleInstrumentedTest.java'), { force: true });
+    if (existsSync(platform)) copyAndroidLocalFiles(resolve(platform), candidate);
+  }
 }
 
-function restorePreservedFiles(bundle) {
-  if (!bundle?.files?.length) return [];
-  const restored = [];
-
-  for (const relPath of bundle.files) {
-    const srcPath = resolve(bundle.root, relPath);
-    const destPath = resolve(relPath);
-    if (!existsSync(srcPath)) continue;
-    mkdirSync(dirname(destPath), { recursive: true });
-    copyFileSync(srcPath, destPath);
-    restored.push(relPath);
+// Copy before swapping so even an interrupted sync retains local signing.
+// Walk hidden key directories too, but never follow links out of the project.
+function copyAndroidLocalFiles(original, candidate) {
+  for (const entry of readdirSync(original, { withFileTypes: true })) {
+    const source = resolve(original, entry.name);
+    const target = resolve(candidate, entry.name);
+    if (entry.isDirectory()) {
+      if (!['build', '.gradle', '.gradle-local', '.git'].includes(entry.name)) copyAndroidLocalFiles(source, target);
+    } else if (['signing.properties', 'local.properties', 'google-services.json'].includes(entry.name) ||
+               /\.(?:keystore|jks|p12|pfx)$/i.test(entry.name)) {
+      mkdirSync(dirname(target), { recursive: true });
+      cpSync(source, target, { verbatimSymlinks: true });
+    }
   }
+}
 
-  rmSync(bundle.root, { recursive: true, force: true });
-  return restored;
+function recreatePlatforms(platforms, opts) {
+  // A private sibling is outside Git and on the same filesystem for rename.
+  // Leave www out of this stage so cap add doesn't run an unpinned Gradle
+  // wrapper. Sync once at the final path after restoring the pinned inputs.
+  const stage = mkdtempSync(resolve('..', '.tadl-native-'));
+  const swaps = [];
+  let recoveryNeeded = false;
+  try {
+    for (const file of ['package.json', 'capacitor.config.ts']) copyFileSync(file, resolve(stage, file));
+    if (existsSync('node_modules')) symlinkSync(resolve('node_modules'), resolve(stage, 'node_modules'), 'dir');
+    for (const platform of platforms) {
+      if (existsSync(platform) && !lstatSync(platform).isDirectory()) fail(`Expected a native directory at ${platform}.`);
+      stagePlatform(stage, platform);
+    }
+
+    for (const platform of platforms) {
+      const original = existsSync(platform) ? resolve(stage, `original-${platform}`) : null;
+      if (original) renameSync(platform, original);
+      swaps.push({ platform, original });
+      renameSync(resolve(stage, platform), platform);
+    }
+    for (const platform of platforms) preparePlatform(platform, opts, APP_NAME);
+  } catch (error) {
+    for (const { platform, original } of swaps.reverse()) {
+      try {
+        if (existsSync(platform)) renameSync(platform, resolve(stage, `failed-${platform}`));
+        if (original) renameSync(original, platform);
+      } catch {
+        recoveryNeeded = true;
+        console.error(`[release-prep] Could not restore ${platform}. Recovery files retained at ${stage}.`);
+      }
+    }
+    throw error;
+  } finally {
+    if (!recoveryNeeded) rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 function replaceAll(content, pattern, replacement, label) {
@@ -302,10 +365,12 @@ function ensureAndroidManifestDeepLinks() {
         `                <action android:name="android.intent.action.VIEW" />\n` +
         `                <category android:name="android.intent.category.DEFAULT" />\n` +
         `                <category android:name="android.intent.category.BROWSABLE" />\n\n` +
-        `                <data android:scheme="https" android:host="${DISCOVERY_HOST}" android:pathPrefix="/GroupedWork/" />\n` +
-        `                <data android:scheme="https" android:host="${DISCOVERY_HOST}" android:pathPrefix="/Record/" />\n` +
-        `                <data android:scheme="https" android:host="${DISCOVERY_HOST}" android:pathPrefix="/Union/Search" />\n` +
-        `                <data android:scheme="https" android:host="${DISCOVERY_HOST}" android:pathPrefix="/Search/" />\n` +
+        `                <data android:scheme="https" />\n` +
+        `                <data android:host="${DISCOVERY_HOST}" />\n` +
+        `                <data android:pathPrefix="/GroupedWork/" />\n` +
+        `                <data android:pathPrefix="/Record/" />\n` +
+        `                <data android:pathPrefix="/Union/Search" />\n` +
+        `                <data android:pathPrefix="/Search/" />\n` +
         `            </intent-filter>\n        </activity>`,
     );
   }
@@ -394,7 +459,7 @@ function ensureAndroidSigningExample() {
   const examplePath = resolve('android/signing.properties.example');
   writeText(
     examplePath,
-    'storeFile=/Users/wjr/keystores/tadl/android/tadlandroid.keystore\nstorePassword=CHANGE_ME\nkeyAlias=CHANGE_ME\nkeyPassword=CHANGE_ME\n',
+    'storeFile=/absolute/path/to/upload.keystore\nstorePassword=CHANGE_ME\nkeyAlias=CHANGE_ME\nkeyPassword=CHANGE_ME\n',
   );
   console.log('[release-prep] Restored Android signing.properties.example.');
 }
@@ -542,38 +607,23 @@ function parseArgs(argv) {
   return opts;
 }
 
-function preparePlatform(platform, opts, appName) {
-  const appId = platform === 'ios' ? IOS_APP_ID : ANDROID_APP_ID;
-  const env = {
+function platformEnv(platform) {
+  return {
     MOBILE_TARGET: platform,
     TADL_TARGET: platform,
-    CAP_APP_ID: appId,
+    CAP_APP_ID: platform === 'ios' ? IOS_APP_ID : ANDROID_APP_ID,
   };
+}
+
+function preparePlatform(platform, opts, appName) {
+  const env = platformEnv(platform);
+  const appId = env.CAP_APP_ID;
 
   console.log(`[release-prep] Platform: ${platform}`);
   console.log(`[release-prep] App ID: ${appId}`);
   console.log(`[release-prep] App Name: ${appName}`);
   console.log(`[release-prep] Version: ${opts.version}`);
   console.log(`[release-prep] Build: ${opts.build}`);
-
-  const platformDir = resolve(platform);
-  const preserved =
-    opts.recreate && platform === 'android'
-      ? preserveFiles(['android/signing.properties', 'android/google-services.json'])
-      : { root: '', files: [] };
-  if (opts.recreate && existsSync(platformDir)) {
-    console.log(`[release-prep] Removing ./${platform} for clean re-add...`);
-    rmSync(platformDir, { recursive: true, force: true });
-  }
-
-  if (!existsSync(platformDir)) {
-    run('npx', ['cap', 'add', platform], env);
-  }
-
-  const restoredLocalFiles = restorePreservedFiles(preserved);
-  if (restoredLocalFiles.length) {
-    console.log(`[release-prep] Restored local ${platform} files: ${restoredLocalFiles.join(', ')}`);
-  }
 
   run('npx', ['cap', 'sync', platform], env);
 
@@ -657,11 +707,13 @@ function main() {
     run('npm', ['run', 'build']);
   }
 
-  if (opts.platform === 'both') {
-    preparePlatform('ios', opts, appName);
-    preparePlatform('android', opts, appName);
+  if (opts.recreate) {
+    recreatePlatforms(platforms, opts);
   } else {
-    preparePlatform(opts.platform, opts, appName);
+    for (const platform of platforms) {
+      if (existsSync(platform)) preparePlatform(platform, opts, appName);
+      else recreatePlatforms([platform], opts);
+    }
   }
 
   printSummary({
@@ -677,4 +729,9 @@ function main() {
   });
 }
 
-main();
+try {
+  main();
+} catch (error) {
+  console.error(`\n[release-prep] ${error.message}`);
+  process.exitCode = 1;
+}

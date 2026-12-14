@@ -42,7 +42,7 @@
           "configurations": {
             "production": {
               "optimization": {
-                "scripts": false,
+                "scripts": true,
                 "styles": {
                   "minify": true,
                   "inlineCritical": false

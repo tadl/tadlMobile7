@@ -1,4 +1,4 @@
-storeFile=/Users/wjr/keystores/tadl/android/tadlandroid.keystore
+storeFile=/absolute/path/to/upload.keystore
 storePassword=CHANGE_ME
 keyAlias=CHANGE_ME
 keyPassword=CHANGE_ME

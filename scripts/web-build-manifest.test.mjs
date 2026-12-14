@@ -65,16 +65,18 @@ function nativeSnapshot(root) {
   return Object.fromEntries(['src/app/globals.ts', 'capacitor.config.ts', ...nativeFiles].map(file => [file, readFileSync(join(root, file), 'utf8')]));
 }
 
-function prep(root, extra = [], { recreate = true } = {}) {
+function prep(root, extra = [], { recreate = true, failAt = '', skipAssets = true } = {}) {
   return spawnSync(process.execPath, [
     join(root, 'scripts/release-prep.mjs'), 'both', '--version', version.version,
-    '--skip-build', '--skip-assets', ...(recreate ? ['--recreate'] : []), ...extra,
+    '--skip-build', ...(skipAssets ? ['--skip-assets'] : []), ...(recreate ? ['--recreate'] : []), ...extra,
   ], {
     cwd: root, encoding: 'utf8',
     env: {
       ...process.env,
       PATH: `${join(root, 'bin')}${delimiter}${process.env.PATH ?? ''}`,
       RELEASE_TEST_SENTINEL: join(root, 'native-command-called'),
+      RELEASE_TEST_ROOT: root,
+      RELEASE_TEST_FAILURE: failAt,
     },
   });
 }
@@ -233,4 +235,99 @@ test('skip-build accepts an explicit matching ten-digit stamp', t => {
   const result = prep(root, ['--update-stamp', '2000010107'], { recreate: false });
   assert.match(result.stdout, /Reusing verified web assets/);
   assert.equal(readFileSync(join(root, 'native-command-called'), 'utf8'), 'cap sync ios\n');
+});
+
+const localAndroidFiles = [
+  'android/signing.properties', 'android/local.properties', 'android/google-services.json',
+  'android/app/google-services.json', 'android/app/keys/synthetic signing.jks', 'android/test.keystore',
+  'android/.keys/.hidden.jks', 'android/keys/example.p12',
+];
+const nativeReleaseInputs = [
+  'ios/App/App.xcodeproj/project.pbxproj',
+  'ios/App/App/PrivacyInfo.xcprivacy',
+  'ios/App/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved',
+  'android/build.gradle',
+  'android/gradle/wrapper/gradle-wrapper.jar',
+  'android/gradle/wrapper/gradle-wrapper.properties',
+  'android/app/src/main/AndroidManifest.xml',
+  'android/app/src/main/res/xml/data_extraction_rules.xml',
+  'android/app/src/androidTest/java/org/TADL/TADLMobile/AppLaunchTest.java',
+];
+
+function nativeFixture(t) {
+  const root = fixture(t);
+  for (const file of localAndroidFiles) put(root, file, `synthetic-local-file ${file}\n`);
+  for (const file of nativeReleaseInputs) put(root, file, readFileSync(join(scripts, '..', file)));
+  put(root, 'android/previous-project', 'original android');
+  put(root, 'ios/previous-project', 'original ios');
+  put(root, 'resources/example', 'synthetic resource');
+  put(root, 'template/ios/App/App/Info.plist', '<key>CFBundleDisplayName</key><string>Example</string>');
+  put(root, 'template/android/app/build.gradle', 'namespace = "test"\napplicationId "test"\nversionCode 1\nversionName "1.0"\n');
+  put(root, 'template/android/app/src/androidTest/java/com/getcapacitor/myapp/ExampleInstrumentedTest.java', 'starter test');
+  put(root, 'bin/npx', `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$RELEASE_TEST_SENTINEL"
+if [ "$1 $2" = "cap add" ]; then
+  test "$PWD" != "$RELEASE_TEST_ROOT"
+  test -f "$RELEASE_TEST_ROOT/android/signing.properties"
+  test ! -e "$RELEASE_TEST_ROOT/.release-prep-preserve"
+  cp -R "$RELEASE_TEST_ROOT/template/$3" "$3"
+fi
+if [ "$*" = "$RELEASE_TEST_FAILURE" ]; then exit 93; fi
+`);
+  chmodSync(join(root, 'bin/npx'), 0o755);
+  build(root);
+  return root;
+}
+
+function assertLocalFiles(root) {
+  for (const file of localAndroidFiles) {
+    assert.equal(readFileSync(join(root, file), 'utf8'), `synthetic-local-file ${file}\n`);
+  }
+  assert.equal(existsSync(join(root, '.release-prep-preserve')), false);
+}
+
+for (const failAt of ['cap add android', 'cap sync android', 'capacitor-assets generate --android']) {
+  test(`clean preparation restores both platforms across repeated failures at ${failAt}`, t => {
+    const root = nativeFixture(t);
+    const before = nativeSnapshot(root);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = prep(root, [], { failAt, skipAssets: false });
+      assert.equal(result.status, 1, result.stdout + result.stderr);
+      assert.ok(readFileSync(join(root, 'native-command-called'), 'utf8').trim().endsWith(failAt));
+      assert.doesNotMatch(result.stdout + result.stderr, /synthetic-local-file/);
+      assertLocalFiles(root);
+      assert.deepEqual(nativeSnapshot(root), before);
+      assert.equal(readFileSync(join(root, 'android/previous-project'), 'utf8'), 'original android');
+      assert.equal(readFileSync(join(root, 'ios/previous-project'), 'utf8'), 'original ios');
+    }
+  });
+}
+
+test('a retry never deletes recovery files from an older version of release preparation', t => {
+  const root = fixture(t);
+  const previous = '.release-prep-preserve/android/signing.properties';
+  put(root, previous, 'synthetic recovery file');
+  build(root);
+  const result = prep(root);
+  assert.equal(result.status, 1);
+  assert.equal(readFileSync(join(root, previous), 'utf8'), 'synthetic recovery file');
+});
+
+test('clean preparation preserves local signing, platform privacy, launch tests and Gradle pins', t => {
+  const root = nativeFixture(t);
+  const result = prep(root);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assertLocalFiles(root);
+  assert.equal(existsSync(join(root, 'android/previous-project')), false);
+  assert.equal(existsSync(join(root, 'ios/previous-project')), false);
+  assert.equal(existsSync(join(root, 'android/app/src/androidTest/java/com/getcapacitor/myapp/ExampleInstrumentedTest.java')), false);
+  for (const file of nativeReleaseInputs) {
+    if (file.endsWith('.pbxproj')) continue;
+    assert.deepEqual(readFileSync(join(root, file)), readFileSync(join(scripts, '..', file)));
+  }
+  const pbx = readFileSync(join(root, 'ios/App/App.xcodeproj/project.pbxproj'), 'utf8');
+  assert.match(pbx, /PBXResourcesBuildPhase;[\s\S]*PrivacyInfo\.xcprivacy in Resources/);
+  assert.match(pbx, /MARKETING_VERSION = 7\.0\.1;/);
+  assert.match(readFileSync(join(root, 'android/app/build.gradle'), 'utf8'), /versionCode 70001/);
 });

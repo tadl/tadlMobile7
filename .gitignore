@@ -70,11 +70,16 @@ testem.log
 Thumbs.db
 
 *.keystore
+*.jks
+*.p12
+*.pfx
 
 # Native local build/signing state
 /android/.gradle-local/
-/android/signing.properties
-/android/local.properties
+/android/**/signing.properties
+/android/**/local.properties
+/android/**/google-services.json
+/.release-prep-preserve/
 /ios/**/*.xcuserstate
 /ios/**/*.xcuserdata/
 /ios/**/*.xcscmblueprint

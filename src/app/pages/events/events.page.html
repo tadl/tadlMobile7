@@ -46,7 +46,11 @@
       <ion-label>
         <h2>{{ ev.title }}</h2>
         @if (!isCancelled(ev)) {
-        <p>{{ ev.start_date | date: 'EEE, MMM d, y · h:mm a' }}</p>
+        @if (ev.allDay) {
+        <p>{{ ev.startsAtDate | date: 'EEE, MMM d, y' : 'UTC' }} · All day</p>
+        } @else {
+        <p>{{ ev.startsAtDate | date: 'EEE, MMM d, y · h:mm a' }}</p>
+        }
         } @else {
         <p class="event-cancelled">Cancelled</p>
         }

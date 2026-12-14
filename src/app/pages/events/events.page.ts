@@ -10,6 +10,7 @@ import { IonicModule } from '@ionic/angular/lazy';
 import { ModalController } from '@ionic/angular/lazy';
 import { Subscription, finalize } from 'rxjs';
 
+import { eventDate } from '../../services/event-time';
 import { Globals } from '../../globals';
 import {
   EventsService,
@@ -44,7 +45,7 @@ export class EventsPage implements OnInit, OnDestroy {
   // (because ion-select works best with strings)
   selectedVenueCode: VenueCode = 'all';
 
-  events: MobileEvent[] = [];
+  events: Array<MobileEvent & { startsAtDate: Date | null }> = [];
 
   private activeRequest?: Subscription;
   private requestRevision = 0;
@@ -172,15 +173,14 @@ export class EventsPage implements OnInit, OnDestroy {
             );
           if (!selectedExists) this.selectedVenueCode = 'all';
 
-          this.events = (res.events || []).slice().sort((a, b) => {
-            const da = new Date(
-              (a.start_date || '').replace(' ', 'T')
-            ).getTime();
-            const db = new Date(
-              (b.start_date || '').replace(' ', 'T')
-            ).getTime();
-            return da - db;
-          });
+          this.events = (res.events || [])
+            .map((item) => ({
+              ...item,
+              startsAtDate: eventDate(item.start_date, item.timezone, item.allDay),
+            }))
+            .sort((a, b) =>
+              (a.startsAtDate?.getTime() ?? Infinity) - (b.startsAtDate?.getTime() ?? Infinity)
+            );
 
           this.loadedVenue = venue;
           this.loading = false;

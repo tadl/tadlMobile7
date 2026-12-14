@@ -5,6 +5,7 @@ import {
   MenuController,
   Platform,
 } from '@ionic/angular/lazy';
+import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { Device } from '@capacitor/device';
 import { App } from '@capacitor/app';
@@ -12,6 +13,8 @@ import { AppLauncher } from '@capacitor/app-launcher';
 import { Network } from '@capacitor/network';
 import { Preferences } from '@capacitor/preferences';
 import { format } from 'date-fns';
+import { feedLink, webLink } from './services/external-links';
+import { LIBRARY_TIME_ZONE } from './services/event-time';
 import { APP_PROFILE } from './app-profile';
 import { BUNDLED_APP_CONFIG } from './app-config.defaults';
 import type { AppConfig, AppConfigLocation } from './services/app-config.types';
@@ -35,7 +38,10 @@ export class Globals {
   private alertController = inject(AlertController);
   private platform = inject(Platform);
 
-  public readonly app_time_zone = 'America/New_York';
+  private launcher: Pick<typeof AppLauncher, 'openUrl'> = AppLauncher;
+  private browser: Pick<typeof Browser, 'open'> = Browser;
+
+  public readonly app_time_zone = LIBRARY_TIME_ZONE;
   private readonly theme_pref_key = 'app:theme_mode';
   private readonly link_pref_key = 'app:link_mode';
   private theme_initialized = false;
@@ -283,22 +289,52 @@ export class Globals {
     }
   }
 
-  async open_page(url: string) {
-    await Browser.open({ url });
+  async open_page(url: string): Promise<void> {
+    const target = webLink(url);
+    if (!target) return this.linkUnavailable();
+    try {
+      if (Capacitor.isNativePlatform()) {
+        await this.browser.open({ url: target });
+      } else {
+        // The browser plugin reports success even for a blocked popup.
+        // Detach the opener before navigating to any external site.
+        const tab = window.open('about:blank', '_blank');
+        if (!tab) return this.linkUnavailable();
+        tab.opener = null;
+        tab.location.replace(target);
+      }
+    } catch {
+      await this.linkUnavailable();
+    }
   }
 
-  async open_external_page(url: string) {
-    const target = (url ?? '').toString().trim();
-    if (!target) return;
+  async open_external_page(url: string, mapFallback?: string): Promise<void> {
+    const fallback = webLink(mapFallback);
+    const map = fallback && /^(maps|comgooglemaps|waze):\/\/\?/i.test(url);
+    const target = map ? url : feedLink(url);
+    if (!target) return this.linkUnavailable();
 
-    try {
-      await AppLauncher.openUrl({ url: target });
+    if (Capacitor.isNativePlatform()) {
+      try {
+        const result = await this.launcher.openUrl({ url: target });
+        if (result.completed) return;
+      } catch {
+        // Try the web destination when no app handles the link.
+      }
+    } else if (target.startsWith('tel:') || target.startsWith('mailto:')) {
+      window.location.assign(target);
       return;
-    } catch {
-      // Fall back to the in-app browser when the launcher path is unavailable.
     }
+    await this.open_page(fallback ?? target);
+  }
 
-    await Browser.open({ url: target });
+  private async linkUnavailable(): Promise<void> {
+    const alert = await this.alertController.create({
+      header: 'Link unavailable',
+      message: 'This link could not be opened on this device.',
+      buttons: ['OK'],
+    });
+    await alert.present();
   }
 
   day_today() {

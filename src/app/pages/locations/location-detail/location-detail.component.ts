@@ -25,6 +25,7 @@ import {
 } from '../../../services/locations.service';
 
 type Location = AppLocation;
+type NavigationOption = { text: string; url: string; fallback?: string };
 type LocationStatusDisplay = {
   label: string;
   detail: string;
@@ -130,14 +131,14 @@ export class LocationDetailComponent {
     const encoded = encodeURIComponent(query);
     const options = await this.navigationOptions(encoded);
     if (options.length === 1) {
-      await this.globals.open_external_page(options[0].url);
+      await this.globals.open_external_page(options[0].url, options[0].fallback);
       return;
     }
 
     const buttons: ActionSheetButton[] = options.map((opt) => ({
       text: opt.text,
       handler: () => {
-        void this.globals.open_external_page(opt.url);
+        void this.globals.open_external_page(opt.url, opt.fallback);
       },
     }));
     buttons.push({ text: 'Close', role: 'cancel' });
@@ -452,55 +453,49 @@ export class LocationDetailComponent {
     }).format(date);
   }
 
-  private async navigationOptions(
-    encodedQuery: string
-  ): Promise<Array<{ text: string; url: string }>> {
-    const browserFallback: Array<{ text: string; url: string }> = [
+  private async navigationOptions(encodedQuery: string): Promise<NavigationOption[]> {
+    // Android can route each HTTPS link to its installed handler or a browser
+    // without probing packages or requiring additional visibility permissions.
+    const webOptions = [
       {
-        text: 'Google Maps (Web)',
+        text: 'Google Maps',
         url: `https://www.google.com/maps/dir/?api=1&destination=${encodedQuery}&travelmode=driving`,
       },
       {
-        text: 'Waze (Web)',
+        text: 'Waze',
         url: `https://waze.com/ul?q=${encodedQuery}&navigate=yes`,
       },
     ];
-
-    if (!Capacitor.isNativePlatform()) {
-      return browserFallback;
-    }
+    if (Capacitor.getPlatform() !== 'ios') return webOptions;
 
     const candidates = [
       {
         text: 'Apple Maps',
         probe: 'maps://',
         url: `maps://?daddr=${encodedQuery}&dirflg=d`,
+        fallback: `https://maps.apple.com/?daddr=${encodedQuery}&dirflg=d`,
       },
       {
         text: 'Google Maps',
         probe: 'comgooglemaps://',
         url: `comgooglemaps://?daddr=${encodedQuery}&directionsmode=driving`,
+        fallback: webOptions[0].url,
       },
       {
         text: 'Waze',
         probe: 'waze://',
         url: `waze://?q=${encodedQuery}&navigate=yes`,
+        fallback: webOptions[1].url,
       },
     ];
-
-    const available: Array<{ text: string; url: string }> = [];
-    for (const candidate of candidates) {
+    const available: NavigationOption[] = [];
+    for (const { probe, ...option } of candidates) {
       try {
-        const result = await AppLauncher.canOpenUrl({ url: candidate.probe });
-        if (result?.value) {
-          available.push({ text: candidate.text, url: candidate.url });
-        }
+        if ((await AppLauncher.canOpenUrl({ url: probe })).value) available.push(option);
       } catch {
-        // Ignore probe failures and continue.
+        // Fall back to web options if no native handler is available.
       }
     }
-
-    if (available.length) return available;
-    return browserFallback;
+    return available.length ? available : webOptions;
   }
 }

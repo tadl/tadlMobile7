@@ -2,6 +2,7 @@ import { Injectable, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable, concat, filter, from, map, tap } from 'rxjs';
 
+import { webLink } from './external-links';
 import { AppCacheService } from './app-cache.service';
 
 export interface WebcamFeedItem {
@@ -30,9 +31,7 @@ export class WebcamsService {
     const network$ = this.http.get<WebcamFeedItem[]>(this.baseUrl).pipe(
       map((items) => this.normalize(items)),
       tap((items) => {
-        this.cache
-          .write(cacheKey, Array.isArray(items) ? items : [])
-          .catch(() => {});
+        this.cache.write(cacheKey, items).catch(() => {});
       })
     );
 
@@ -40,9 +39,10 @@ export class WebcamsService {
   }
 
   private normalize(items: WebcamFeedItem[]): WebcamFeedItem[] {
-    return (Array.isArray(items) ? items : [])
+    if (!Array.isArray(items)) throw new Error('Invalid webcams feed');
+    return items
       .filter(
-        (item) => !!item?.title && !!item?.youtube_url && !!item?.embed_url
+        (item) => !!item?.title && !!webLink(item?.youtube_url) && !!item?.embed_url
       )
       .filter((item) => item.active !== false)
       .sort(

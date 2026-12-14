@@ -1,10 +1,12 @@
 import {
   Component,
+  DestroyRef,
   NgZone,
   OnInit,
   inject,
   ChangeDetectionStrategy,
 } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { CommonModule } from '@angular/common';
 import { RouterModule } from '@angular/router';
 import {
@@ -18,13 +20,14 @@ import {
   ActionSheetController,
   AlertController,
   ModalController,
+  NavController,
   Platform,
   PopoverController,
 } from '@ionic/angular/lazy';
 import { App } from '@capacitor/app';
 import { Keyboard } from '@capacitor/keyboard';
 import { SplashScreen } from '@capacitor/splash-screen';
-import { fromEvent, Observable } from 'rxjs';
+import { fromEvent, merge, Observable, timer } from 'rxjs';
 import { distinctUntilChanged, filter, take } from 'rxjs/operators';
 import { NavigationEnd, NavigationStart, Router } from '@angular/router';
 
@@ -49,6 +52,8 @@ import { APP_PROFILE } from './app-profile';
 export class AppComponent implements OnInit {
   globals = inject(Globals);
   private platform = inject(Platform);
+  private nav = inject(NavController);
+  private destroyRef = inject(DestroyRef);
   private auth = inject(AuthService);
   private loading = inject(LoadingService);
   private cacheWarm = inject(CacheWarmService);
@@ -103,14 +108,25 @@ export class AppComponent implements OnInit {
   constructor() {
     this.isLoading$ = this.loading.isLoading$();
     this.applyProfileTheme();
+    // Ionic handles open menus and overlays first. Consume the event before
+    // its default priority-0 navigation so the stack pops at most once.
+    const back = this.platform.backButton.subscribeWithPriority(1, async () => {
+      // A non-dismissible overlay does not install Ionic's dismissal handler.
+      // Keep the route underneath it in place.
+      if (await this.currentOverlay()) return;
+      if (!(await this.nav.pop())) await this.globals.confirm_exit();
+    });
+    this.destroyRef.onDestroy(() => back.unsubscribe());
 
     this.platform.ready().then(async () => {
       try {
-        // Ensure splash stays visible through cold-start initialization.
-        await SplashScreen.show({
+        const showing = SplashScreen.show({
           autoHide: false,
           showDuration: 0,
         }).catch(() => {});
+
+        this.whenInitialNavigationReady();
+        await showing;
 
         await this.safeBootStep('getDeviceInfo', () =>
           this.globals.getDeviceInfo()
@@ -123,13 +139,6 @@ export class AppComponent implements OnInit {
         );
         await this.safeBootStep('initNetworkStatusTracking', async () => {
           this.globals.initNetworkStatusTracking();
-        });
-
-        await this.safeBootStep('registerBackButton', async () => {
-          App.addListener('backButton', ({ canGoBack }) => {
-            if (canGoBack) this.globals.go_back();
-            else this.globals.confirm_exit();
-          });
         });
 
         await this.safeBootStep('registerAppStateChange', async () => {
@@ -161,8 +170,6 @@ export class AppComponent implements OnInit {
             void this.globals.refreshModalState();
           });
         }
-
-        this.whenInitialNavigationReady();
       } catch (err) {
         console.error('[App] startup failed', err);
         this.hideLaunchSplash();
@@ -292,15 +299,15 @@ export class AppComponent implements OnInit {
   }
 
   private whenInitialNavigationReady() {
-    this.router.events
-      .pipe(
-        filter((e): e is NavigationEnd => e instanceof NavigationEnd),
-        take(1)
-      )
+    if (this.router.navigated) {
+      this.hideLaunchSplash();
+      return;
+    }
+    merge(
+      this.router.events.pipe(filter((event) => event instanceof NavigationEnd)),
+      timer(3500)
+    ).pipe(take(1), takeUntilDestroyed(this.destroyRef))
       .subscribe(() => this.hideLaunchSplash());
-
-    // Fallback: don't block forever if navigation events are delayed unexpectedly.
-    window.setTimeout(() => this.hideLaunchSplash(), 3500);
   }
 
   private hideLaunchSplash() {
@@ -353,18 +360,20 @@ export class AppComponent implements OnInit {
     }
   }
 
+  private async currentOverlay() {
+    const overlays = await Promise.all([
+      this.modalCtrl.getTop(),
+      this.actionSheetCtrl.getTop(),
+      this.popoverCtrl.getTop(),
+      this.alertCtrl.getTop(),
+    ]);
+    return overlays.find((overlay) => !!overlay);
+  }
+
   private async dismissOpenOverlaysIfAny(): Promise<void> {
     try {
       for (let i = 0; i < 8; i += 1) {
-        const [topModal, topActionSheet, topPopover, topAlert] =
-          await Promise.all([
-            this.modalCtrl.getTop(),
-            this.actionSheetCtrl.getTop(),
-            this.popoverCtrl.getTop(),
-            this.alertCtrl.getTop(),
-          ]);
-
-        const topOverlay = topModal ?? topActionSheet ?? topPopover ?? topAlert;
+        const topOverlay = await this.currentOverlay();
         if (!topOverlay) break;
 
         await topOverlay.dismiss();

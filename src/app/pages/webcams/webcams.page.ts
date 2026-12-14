@@ -1,10 +1,11 @@
 import {
   Component,
-  OnInit,
+  DestroyRef,
   inject,
   ChangeDetectionStrategy,
 } from '@angular/core';
 
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { IonicModule } from '@ionic/angular/lazy';
 import { finalize } from 'rxjs';
 
@@ -25,26 +26,31 @@ interface WebcamStreamViewModel {
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [IonicModule],
 })
-export class WebcamsPage implements OnInit {
+export class WebcamsPage {
+  private destroyRef = inject(DestroyRef);
   globals = inject(Globals);
   private webcamsService = inject(WebcamsService);
 
   webcams: WebcamStreamViewModel[] = [];
   loading = false;
 
-  ngOnInit() {
-    this.refresh();
-  }
+  error: string | null = null;
 
   ionViewWillEnter() {
     this.refresh();
   }
 
   refresh(event?: CustomEvent) {
+    if (this.loading) {
+      event?.detail?.complete?.();
+      return;
+    }
     this.loading = true;
+    this.error = null;
     this.webcamsService
       .getWebcams()
       .pipe(
+        takeUntilDestroyed(this.destroyRef),
         finalize(() => {
           this.loading = false;
           event?.detail?.complete?.();
@@ -55,7 +61,9 @@ export class WebcamsPage implements OnInit {
           this.webcams = items.map((item) => this.toStream(item));
         },
         error: () => {
-          this.webcams = [];
+          this.error = this.webcams.length
+            ? 'Could not refresh webcams. Showing saved webcams.'
+            : 'Could not load webcams. Pull down to try again.';
         },
       });
   }

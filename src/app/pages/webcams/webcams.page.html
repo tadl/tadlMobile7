@@ -32,6 +32,10 @@
     <ion-card class="webcams-state-card">
       <ion-card-content>Loading webcams...</ion-card-content>
     </ion-card>
+    } @if (error) {
+    <ion-card class="webcams-state-card" role="status">
+      <ion-card-content>{{ error }}</ion-card-content>
+    </ion-card>
     } @if (webcams.length) {
     <ion-list class="webcams-list">
       @for (cam of webcams; track cam) {
@@ -50,7 +54,7 @@
       </ion-item>
       }
     </ion-list>
-    } @if (!loading && !webcams.length) {
+    } @if (!loading && !error && !webcams.length) {
     <ion-card class="webcams-state-card">
       <ion-card-content>No webcams are available right now.</ion-card-content>
     </ion-card>

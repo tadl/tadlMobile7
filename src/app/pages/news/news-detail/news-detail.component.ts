@@ -8,6 +8,7 @@ import {
 import { SecurityContext } from '@angular/core';
 import { IonicModule, ModalController } from '@ionic/angular/lazy';
 import { DomSanitizer } from '@angular/platform-browser';
+import { feedLink, webLink } from '../../../services/external-links';
 import { Globals } from '../../../globals';
 import { NewsletterItem } from '../../../services/news.service';
 import { DiscoveryLinkRouterService } from '../../../services/discovery-link-router.service';
@@ -95,8 +96,7 @@ export class NewsDetailComponent {
   }
 
   postUrl(): string | null {
-    const u = (this.news?.url ?? '').toString().trim();
-    return u || null;
+    return webLink(this.news?.url, this.globals.website_base);
   }
 
   htmlContent(): string {
@@ -109,15 +109,7 @@ export class NewsDetailComponent {
   }
 
   private resolveLinkUrl(url?: string): string {
-    const raw = (url ?? '').toString().trim();
-    if (!raw) return '';
-
-    try {
-      const base = this.postUrl() || this.globals.aspen_discovery_base;
-      return new URL(raw, base).toString();
-    } catch {
-      return raw;
-    }
+    return feedLink(url, this.postUrl() ?? this.globals.website_base) ?? '';
   }
 
   private buildHtmlContent(raw: string): string {
@@ -132,6 +124,12 @@ export class NewsDetailComponent {
     const body = doc.body;
     if (!body) return '';
 
+    body.querySelectorAll('a[href]').forEach((link) => {
+      const href = this.resolveLinkUrl(link.getAttribute('href') ?? '');
+      if (!href) link.removeAttribute('href');
+      else link.setAttribute('href', href);
+      link.setAttribute('rel', 'noopener noreferrer');
+    });
     return body.innerHTML.trim();
   }
 

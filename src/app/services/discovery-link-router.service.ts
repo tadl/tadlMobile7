@@ -3,6 +3,7 @@ import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
 import { Router } from '@angular/router';
 
+import { webLink } from './external-links';
 import { Globals } from '../globals';
 import { AuthService } from './auth.service';
 import { AccountStoreService } from './account-store.service';
@@ -23,7 +24,7 @@ export class DiscoveryLinkRouterService {
 
   isDiscoveryUrl(rawUrl: string): boolean {
     const parsed = this.tryParse(rawUrl);
-    return (parsed?.hostname ?? '').toLowerCase() === this.discoveryHostname();
+    return !!parsed && parsed.hostname.toLowerCase() === this.discoveryHostname();
   }
 
   async routeIfHandled(
@@ -82,11 +83,8 @@ export class DiscoveryLinkRouterService {
   }
 
   private tryParse(rawUrl: string): URL | null {
-    try {
-      return new URL((rawUrl ?? '').toString().trim());
-    } catch {
-      return null;
-    }
+    const target = webLink(rawUrl);
+    return target ? new URL(target) : null;
   }
 
   private discoveryHostname(): string {

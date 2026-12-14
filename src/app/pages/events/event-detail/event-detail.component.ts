@@ -21,6 +21,8 @@ import { Capacitor } from '@capacitor/core';
 import { CapacitorCalendar } from '@ebarooni/capacitor-calendar';
 import { Subscription, isObservable, lastValueFrom } from 'rxjs';
 
+import { feedLink, webLink } from '../../../services/external-links';
+import { eventDate, eventEnd } from '../../../services/event-time';
 import { EventsService } from '../../../services/events.service';
 import { Globals } from '../../../globals';
 import { DiscoveryLinkRouterService } from '../../../services/discovery-link-router.service';
@@ -85,6 +87,8 @@ export class EventDetailComponent implements OnInit, OnChanges, OnDestroy {
   private sanitizer = inject(DomSanitizer);
   private discoveryLinks = inject(DiscoveryLinkRouterService);
   private toast = inject(ToastService);
+  private calendar: Pick<typeof CapacitorCalendar, 'createEventWithPrompt' | 'requestWriteOnlyCalendarAccess'> =
+    CapacitorCalendar;
   private document = inject<Document>(DOCUMENT);
 
   /** Provide an event object directly (preferred). */
@@ -253,11 +257,11 @@ export class EventDetailComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   get startsAtDate(): Date | null {
-    return this.parseDate(this.startsAt);
+    return eventDate(this.startsAt, this.event?.timezone, this.event?.allDay);
   }
 
   get endsAtDate(): Date | null {
-    return this.parseDate(this.endsAt);
+    return eventDate(this.endsAt, this.event?.timezone, this.event?.allDay);
   }
 
   get location(): string | null {
@@ -288,9 +292,8 @@ export class EventDetailComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   get externalUrl(): string | null {
-    return (this.event?.registrationUrl || this.event?.url || null) as
-      | string
-      | null;
+    return webLink(this.event?.registrationUrl, this.globals.website_base) ??
+      webLink(this.event?.url, this.globals.website_base);
   }
 
   get calendarLocation(): string {
@@ -395,31 +398,11 @@ export class EventDetailComponent implements OnInit, OnChanges, OnDestroy {
     return this.descriptionHtmlCacheValue;
   }
 
-  private parseDate(value: any): Date | null {
-    if (!value) return null;
-
-    if (value instanceof Date) return isNaN(value.getTime()) ? null : value;
-
-    const s = String(value).trim();
-    if (!s) return null;
-    if (s === '0' || /^0+$/.test(s)) return null;
-    if (s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined')
-      return null;
-    if (s === '0000-00-00' || s.startsWith('0000-00-00 ')) return null;
-
-    // Normalize common "YYYY-MM-DD HH:MM:SS" -> "YYYY-MM-DDTHH:MM:SS"
-    // Safari/iOS is picky; this avoids "Invalid Date".
-    const normalized = s.includes('T') ? s : s.replace(' ', 'T');
-
-    const d = new Date(normalized);
-    return isNaN(d.getTime()) ? null : d;
-  }
-
-  private parseRegistrationDate(value: any): Date | null {
+  private parseRegistrationDate(value: string | null): Date | null {
     const raw = (value ?? '').toString().trim();
     if (!raw) return null;
 
-    const parsed = this.parseDate(raw);
+    const parsed = eventDate(raw, this.event?.timezone);
     if (!parsed) return null;
 
     // Feed sentinel values for "no registration date" can arrive as epoch-ish strings.
@@ -474,20 +457,28 @@ export class EventDetailComponent implements OnInit, OnChanges, OnDestroy {
     if (!start) return;
 
     try {
-      const permission =
-        await CapacitorCalendar.requestWriteOnlyCalendarAccess();
-      if (permission?.result !== 'granted') {
-        this.toast.presentToast(
-          'Calendar access was not granted. You can still use the .ics option.'
-        );
-        return;
+      const ios = Capacitor.getPlatform() === 'ios';
+      // Android's prompt launches ACTION_INSERT. The calendar app handles
+      // the save, so requesting direct calendar access would block the editor.
+      if (ios) {
+        const permission = await this.calendar.requestWriteOnlyCalendarAccess();
+        if (permission?.result !== 'granted') {
+          await this.toast.presentToast(
+            'Calendar access was not granted. You can still use the .ics option.'
+          );
+          return;
+        }
       }
 
       const end = this.calendarEndDate(start);
-      await CapacitorCalendar.createEventWithPrompt({
+      // EventKit interprets all-day boundaries at local midnight.
+      const timestamp = (value: Date) => ios && this.event?.allDay
+        ? new Date(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()).getTime()
+        : value.getTime();
+      await this.calendar.createEventWithPrompt({
         title: this.title,
-        startDate: start.getTime(),
-        endDate: end.getTime(),
+        startDate: timestamp(start),
+        endDate: timestamp(end),
         isAllDay: this.event?.allDay === true,
         description: this.calendarDetailsText(),
         location: this.calendarLocation || undefined,
@@ -622,7 +613,7 @@ export class EventDetailComponent implements OnInit, OnChanges, OnDestroy {
     // Keep links safe and consistent.
     body.querySelectorAll('a').forEach((link) => {
       const href = (link.getAttribute('href') ?? '').trim();
-      if (!href || this.isUnsafeHref(href)) {
+      if (!this.resolveLinkUrl(href)) {
         link.removeAttribute('href');
       }
       link.setAttribute('target', '_blank');
@@ -652,18 +643,7 @@ export class EventDetailComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private calendarEndDate(start: Date): Date {
-    const explicitEnd = this.endsAtDate;
-    if (explicitEnd && explicitEnd.getTime() > start.getTime()) {
-      return explicitEnd;
-    }
-
-    if (this.event?.allDay === true) {
-      const nextDay = new Date(start);
-      nextDay.setDate(nextDay.getDate() + 1);
-      return nextDay;
-    }
-
-    return new Date(start.getTime() + 2 * 60 * 60 * 1000);
+    return eventEnd(start, this.endsAt, this.event?.timezone, this.event?.allDay);
   }
 
   private calendarDetailsText(): string {
@@ -691,12 +671,7 @@ export class EventDetailComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private formatDateForCalendar(value: Date, allDay: boolean): string {
-    if (allDay) {
-      const year = value.getFullYear();
-      const month = String(value.getMonth() + 1).padStart(2, '0');
-      const day = String(value.getDate()).padStart(2, '0');
-      return `${year}${month}${day}`;
-    }
+    if (allDay) return value.toISOString().slice(0, 10).replaceAll('-', '');
 
     const year = value.getUTCFullYear();
     const month = String(value.getUTCMonth() + 1).padStart(2, '0');
@@ -710,7 +685,7 @@ export class EventDetailComponent implements OnInit, OnChanges, OnDestroy {
   private escapeIcsText(value: string): string {
     return (value ?? '')
       .replace(/\\/g, '\\\\')
-      .replace(/\r?\n/g, '\\n')
+      .replace(/\r\n?|\n/g, '\\n')
       .replace(/,/g, '\\,')
       .replace(/;/g, '\\;');
   }
@@ -748,24 +723,7 @@ export class EventDetailComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private resolveLinkUrl(url?: string): string {
-    const raw = (url ?? '').toString().trim();
-    if (!raw) return '';
-
-    try {
-      const base = this.externalUrl || this.globals.aspen_discovery_base;
-      return new URL(raw, base).toString();
-    } catch {
-      return raw;
-    }
-  }
-
-  private isUnsafeHref(href: string): boolean {
-    const lower = href.toLowerCase();
-    return (
-      lower.startsWith('javascript:') ||
-      lower.startsWith('data:') ||
-      lower.startsWith('vbscript:')
-    );
+    return feedLink(url, this.externalUrl ?? this.globals.website_base) ?? '';
   }
 
   private stripAttributes(element: Element, allowed: string[]): void {

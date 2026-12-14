@@ -1,5 +1,6 @@
 import { ComponentFixture, TestBed, waitForAsync } from '@angular/core/testing';
 
+import { Capacitor } from '@capacitor/core';
 import { LocationDetailComponent } from './location-detail.component';
 import { APP_TEST_PROVIDERS } from '../../../../testing/app-test-providers';
 import type { AppLocation } from '../../../services/locations.service';
@@ -46,6 +47,17 @@ describe('LocationDetailComponent', () => {
     expect(
       fixture.nativeElement.querySelector('.exceptions-card')?.textContent
     ).toContain('Holiday');
+  });
+
+  it('offers Android directions without requiring a package-visibility query', async () => {
+    spyOn(Capacitor, 'getPlatform').and.returnValue('android');
+    const options = await component['navigationOptions']('Example%20Library');
+
+    expect(options.map((item) => item.text)).toEqual(['Google Maps', 'Waze']);
+    for (const option of options) {
+      expect(option.url).toMatch(/^https:\/\//);
+      expect(option.url).toContain('Example%20Library');
+    }
   });
 
   function locationWithExceptions(

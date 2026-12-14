@@ -1,8 +1,10 @@
-import { Component, inject, ChangeDetectionStrategy } from '@angular/core';
+import { Component, inject, ChangeDetectionStrategy, OnDestroy } from '@angular/core';
 
 import { IonicModule, ModalController } from '@ionic/angular/lazy';
 import {
   concat,
+  filter,
+  take,
   concatMap,
   exhaustMap,
   finalize,
@@ -32,7 +34,7 @@ import { FormatFamilyService } from '../../services/format-family.service';
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [IonicModule],
 })
-export class CheckoutHistoryPage {
+export class CheckoutHistoryPage implements OnDestroy {
   globals = inject(Globals);
   private toast = inject(ToastService);
   private auth = inject(AuthService);
@@ -53,13 +55,26 @@ export class CheckoutHistoryPage {
   infiniteDisabled = true;
 
   ionViewWillEnter() {
-    this.items = [];
+    this.ionViewDidLeave();
+    const session = this.auth.captureActiveProfileSession();
+    if (!session) return;
+    this.auth.authState().pipe(
+      filter(() => !this.auth.isActiveProfileSession(session)),
+      take(1),
+      takeUntil(this.viewLeft)
+    ).subscribe(() => this.ionViewDidLeave());
     this.refresh();
+  }
+
+  ngOnDestroy() {
+    this.ionViewDidLeave();
   }
 
   ionViewDidLeave() {
     this.viewLeft.next();
     this.items = [];
+    this.historyMessage = '';
+    this.infiniteDisabled = true;
   }
 
   refresh(ev?: any) {
@@ -87,7 +102,8 @@ export class CheckoutHistoryPage {
       .fetchReadingHistoryPage(this.page, this.pageSize, this.sort, '', true)
       .pipe(
         concatMap((res) => {
-          if (!res?.success || !this.isLoginUnsuccessful(res?.message)) {
+          if (res?.success !== false || !this.isLoginUnsuccessful(res.message) ||
+              ['disabled', 'importing', 'pending'].includes(res.historyStatus ?? '')) {
             return of(res);
           }
 
@@ -320,10 +336,7 @@ export class CheckoutHistoryPage {
   }
 
   private isLoginUnsuccessful(message?: string): boolean {
-    return (message ?? '')
-      .toString()
-      .toLowerCase()
-      .includes('login unsuccessful');
+    return /^login unsuccessful[.!]?$/i.test(message?.trim() ?? '');
   }
 
   private normalizeHistoryItems(

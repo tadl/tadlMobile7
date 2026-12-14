@@ -72,8 +72,14 @@ export class PatronService {
       .pipe(
         map((raw) => {
           const r = raw?.result ?? raw;
+          const rejected = r?.success === false &&
+            typeof r.message === 'string' && /^login unsuccessful[.!]?$/i.test(r.message.trim());
+          if (!rejected && (r?.success !== true || !r.profile ||
+            typeof r.profile !== 'object' || Array.isArray(r.profile) || !Object.keys(r.profile).length)) {
+            throw new Error('Could not confirm account status.');
+          }
           return {
-            success: !!r?.success,
+            success: r.success === true,
             profile: r?.profile,
             message: r?.message,
           } satisfies AspenPatronProfileResponse;

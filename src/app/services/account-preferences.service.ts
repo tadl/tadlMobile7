@@ -1,7 +1,8 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
-import { Observable, catchError, from, map, of, switchMap, tap } from 'rxjs';
+import { Observable, from, map, of, switchMap, throwError } from 'rxjs';
 
+import { AuthService, type ActiveProfileSession } from './auth.service';
 import { Globals } from '../globals';
 import { AppCacheService } from './app-cache.service';
 
@@ -40,6 +41,7 @@ export interface PreferencesUpdateResult {
 
 @Injectable({ providedIn: 'root' })
 export class AccountPreferencesService {
+  private auth = inject(AuthService);
   private http = inject(HttpClient);
   private globals = inject(Globals);
   private cache = inject(AppCacheService);
@@ -59,11 +61,9 @@ export class AccountPreferencesService {
   parsePayload(raw: unknown): PreferencesPayload | null {
     const isRecord = (value: unknown): value is Record<string, unknown> =>
       typeof value === 'object' && value !== null && !Array.isArray(value);
-    if (!isRecord(raw)) return null;
+    if (!isRecord(raw) || this.failed(raw)) return null;
     const root = raw['result'] ?? raw;
-    if (!isRecord(root) || root['success'] === false || root['ok'] === false || root['error']) return null;
-    const messages = root['messages'];
-    if (Array.isArray(messages) && messages.some(message => isRecord(message) && message['error'])) return null;
+    if (!isRecord(root) || this.failed(root)) return null;
     const preferences = root['preferences'];
     if (!isRecord(preferences) || !Object.prototype.hasOwnProperty.call(preferences, 'pickup_library')) return null;
     const pickup = preferences['pickup_library'];
@@ -82,7 +82,7 @@ export class AccountPreferencesService {
       .set('username', (username ?? '').trim())
       .set('password', (password ?? '').trim());
 
-    return this.http.get<any>(this.preferencesFetchUrl(), { params }).pipe(
+    return this.http.post<unknown>(this.preferencesFetchUrl(), params).pipe(
       map((raw) => {
         const payload = this.parsePayload(raw);
         if (!payload) throw new Error('Could not load account preferences.');
@@ -99,8 +99,11 @@ export class AccountPreferencesService {
     const id = (accountId ?? '').trim();
     if (!id) return this.fetchByCredentials(username, password);
 
+    const session = this.auth.captureActiveProfileSession();
     return this.fetchByCredentials(username, password).pipe(
-      switchMap(res => from(this.persistAccountCache(id, res)).pipe(map(() => res)))
+      switchMap(res => this.isCurrent(session, id)
+        ? from(this.persistAccountCache(id, res)).pipe(map(() => res))
+        : of(res))
     );
   }
 
@@ -124,15 +127,13 @@ export class AccountPreferencesService {
       params = params.set('v', '5');
     }
 
-    return this.http.get<any>(this.preferencesUpdateUrl(), { params }).pipe(
+    return this.http.post<any>(this.preferencesUpdateUrl(), params).pipe(
       map((raw) => {
         const root = raw?.result ?? raw ?? {};
         const user = root?.user ?? {};
-        const prefs = root?.preferences
-          ? this.normalizePreferences(root.preferences)
-          : undefined;
-        const message = this.extractMessage(root);
-        const success = this.inferSuccess(root);
+        const prefs = this.parsePayload(raw)?.preferences;
+        const success = this.inferSuccess(root) && !this.failed(raw);
+        const message = this.extractMessage(this.failed(raw) ? raw : root, success);
 
         return {
           success,
@@ -157,46 +158,22 @@ export class AccountPreferencesService {
     const pass = (password ?? '').trim();
     const inMemoryToken = (currentToken ?? '').trim();
 
-    const getToken$ = inMemoryToken
-      ? of(inMemoryToken)
-      : from(this.cache.read<string>(this.tokenCacheKey(id))).pipe(
-          map((t) => (t ?? '').toString().trim())
-        );
-
-    return getToken$.pipe(
-      switchMap((token) => {
-        if (!token) {
-          return this.fetchByCredentials(user, pass).pipe(
-            tap((res) => this.persistAccountCache(id, res)),
-            switchMap((res) =>
-              this.updateByToken(res.token, values, user, pass)
-            )
-          );
-        }
-
-        return this.updateByToken(token, values, user, pass).pipe(
-          switchMap((res) => {
-            if (!this.shouldRetryWithCredentials(res)) {
-              return of(res);
-            }
-            return this.fetchByCredentials(user, pass).pipe(
-              tap((fresh) => this.persistAccountCache(id, fresh)),
-              switchMap((fresh) =>
-                this.updateByToken(fresh.token, values, user, pass)
-              )
-            );
-          }),
-          catchError(() =>
-            this.fetchByCredentials(user, pass).pipe(
-              tap((fresh) => this.persistAccountCache(id, fresh)),
-              switchMap((fresh) =>
-                this.updateByToken(fresh.token, values, user, pass)
-              )
-            )
-          )
-        );
+    const session = this.auth.captureActiveProfileSession();
+    const token$ = inMemoryToken ? of(inMemoryToken) : from(this.getCachedToken(id));
+    return token$.pipe(
+      switchMap(token => {
+        if (!this.isCurrent(session, id)) return throwError(() => new Error('Account changed.'));
+        // The proxy handles expired tokens. Never replay a mutation after an
+        // ambiguous response, even if a fresh credentials read succeeds.
+        return this.updateByToken(token ?? '', values, user, pass);
       })
     );
+  }
+
+  private isCurrent(session: ActiveProfileSession | null, id: string): boolean {
+    const current = this.auth.captureActiveProfileSession();
+    return !!session && session.accountId === id && current?.accountId === id &&
+      current.revision === session.revision;
   }
 
   async persistTokenForAccount(
@@ -245,12 +222,19 @@ export class AccountPreferencesService {
     return s === 'true' || s === '1' || s === 'yes';
   }
 
-  private extractMessage(root: any): string {
+  private failed(root: any): boolean {
+    return !root || typeof root !== 'object' || !!root.error || root.ok === false ||
+      ('success' in root && root.success !== true) ||
+      (Array.isArray(root.messages) && root.messages.some((msg: { error?: unknown, success?: unknown }) =>
+        !!msg?.error || msg?.success === false));
+  }
+
+  private extractMessage(root: any, success: boolean): string {
     const messages = Array.isArray(root?.messages) ? root.messages : [];
-    const first = messages[0] ?? {};
+    const first = messages.find((msg: {error?: string}) => msg?.error) ?? messages[0] ?? {};
     if (typeof first?.error === 'string' && first.error.trim())
       return first.error.trim();
-    if (typeof first?.success === 'string' && first.success.trim())
+    if (success && typeof first?.success === 'string' && first.success.trim())
       return first.success.trim();
     if (typeof root?.message === 'string' && root.message.trim())
       return root.message.trim();
@@ -260,14 +244,10 @@ export class AccountPreferencesService {
   }
 
   private inferSuccess(root: any): boolean {
-    if (root?.success === false) return false;
-    const messages = Array.isArray(root?.messages) ? root.messages : [];
-    const first = messages[0] ?? {};
-    if (first?.error) return false;
-    if (first?.success) return true;
-    if (root?.preferences) return true;
-    if (root?.user) return true;
-    return root?.success === true;
+    if (this.failed(root)) return false;
+    const messages = Array.isArray(root.messages) ? root.messages : [];
+    return root.success === true || messages.some((m: { success?: unknown }) =>
+      m?.success === true || (typeof m?.success === 'string' && !!m.success.trim()));
   }
 
   private async persistAccountCache(
@@ -311,17 +291,5 @@ export class AccountPreferencesService {
 
   private preferencesUpdateUrl(): string {
     return `${this.globals.aspen_api_base}/Preferences/update_preferences`;
-  }
-
-  private shouldRetryWithCredentials(res: PreferencesUpdateResult): boolean {
-    if (!res || res.success) return false;
-    const msg = (res.message ?? '').toLowerCase();
-    if (!msg) return true;
-    return (
-      msg.includes('token') ||
-      msg.includes('login') ||
-      msg.includes('not logged in') ||
-      msg.includes('invalid')
-    );
   }
 }

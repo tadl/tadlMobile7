@@ -63,6 +63,44 @@ describe('AuthService profile refresh account isolation', () => {
     flushMicrotasks();
   }));
 
+  it('waits for secure credential migration before restoring an older account', fakeAsync(() => {
+    const migrated = deferred<StoredAccountMeta>();
+    accounts.getPassword.calls.reset();
+    accounts.getActiveAccountMeta.and.returnValue(migrated.promise);
+    service.restore().subscribe();
+    flushMicrotasks();
+    expect(accounts.getPassword).not.toHaveBeenCalled();
+    migrated.resolve(accountA);
+    flushMicrotasks();
+    expect(accounts.getPassword).toHaveBeenCalledOnceWith(accountA.id);
+    expect(service.snapshot().isLoggedIn).toBeTrue();
+  }));
+
+  it('does not restore a cached profile without the secure credential', fakeAsync(() => {
+    accounts.getPassword.and.resolveTo(null);
+    service.restore().subscribe();
+    flushMicrotasks();
+    expect(service.snapshot().isLoggedIn).toBeFalse();
+    expect(accounts.removeAccount).not.toHaveBeenCalled();
+  }));
+
+  it('retains the active account if a successful response omits the profile', fakeAsync(() => {
+    service.refreshActiveProfile().subscribe();
+    flushMicrotasks();
+    refresh.next({success: true});
+    flushMicrotasks();
+    expect(accounts.removeAccount).not.toHaveBeenCalled();
+    expect(service.snapshot().profile).toEqual(profileA);
+  }));
+
+  it('does not save a password under another account after a switch', fakeAsync(() => {
+    const session = service.captureActiveProfileSession()!;
+    switchToB();
+    void service.updatePasswordForSession(session, 'synthetic-new');
+    flushMicrotasks();
+    expect(accounts.setPassword).not.toHaveBeenCalled();
+  }));
+
   function switchToB() {
     service.switchAccount(accountB.id).subscribe();
     flushMicrotasks();

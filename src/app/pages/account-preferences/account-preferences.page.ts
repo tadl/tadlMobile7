@@ -1,4 +1,4 @@
-import { Component, inject, ChangeDetectionStrategy } from '@angular/core';
+import { Component, inject, OnDestroy, ChangeDetectionStrategy } from '@angular/core';
 import type { PopoverOptions } from '@ionic/core';
 
 import { FormsModule } from '@angular/forms';
@@ -8,6 +8,8 @@ import {
   AlertController,
 } from '@ionic/angular/lazy';
 import {
+  Subject,
+  firstValueFrom,
   exhaustMap,
   finalize,
   switchMap,
@@ -20,7 +22,7 @@ import { HistorySettingsService } from '../../services/history-settings.service'
 
 import { Globals } from '../../globals';
 import { ToastService } from '../../services/toast.service';
-import { AuthService } from '../../services/auth.service';
+import { AuthService, type ActiveProfileSession } from '../../services/auth.service';
 import { AccountStoreService } from '../../services/account-store.service';
 import {
   AccountPreferencesService,
@@ -41,7 +43,7 @@ interface SelectOption {
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [FormsModule, IonicModule],
 })
-export class AccountPreferencesPage {
+export class AccountPreferencesPage implements OnDestroy {
   globals = inject(Globals);
   private auth = inject(AuthService);
   private accounts = inject(AccountStoreService);
@@ -65,10 +67,13 @@ export class AccountPreferencesPage {
   };
 
   private token = '';
-  private activeAccountId = '';
   private activeUsername = '';
   private activePassword = '';
-  private ignoreCircHistoryChange = false;
+  private session: ActiveProfileSession | null = null;
+  private readonly leave = new Subject<void>();
+  private readonly accountChange = new Subject<void>();
+  private dialog?: HTMLIonAlertElement | HTMLIonActionSheetElement;
+  stale = false;
 
   get pickupOptions(): SelectOption[] {
     const selected = this.preferences?.pickup_library;
@@ -85,9 +90,48 @@ export class AccountPreferencesPage {
   }
 
   ionViewWillEnter() {
+    this.ionViewDidLeave();
+    this.auth.authState().pipe(takeUntil(this.leave)).subscribe(() => {
+      if (this.isCurrent(this.session)) return;
+      this.resetForm();
+      this.session = this.auth.captureActiveProfileSession();
+      if (this.session) void this.loadPreferences();
+    });
+  }
+
+  ionViewDidLeave() {
+    this.leave.next();
+    this.resetForm();
+  }
+
+  ngOnDestroy() {
+    this.ionViewDidLeave();
+  }
+
+  private resetForm() {
+    this.session = null;
+    this.accountChange.next();
+    void this.dialog?.dismiss();
+    this.dialog = undefined;
+    this.token = this.activeUsername = this.activePassword = '';
+    this.preferences = null;
+    this.loading = this.saving = this.stale = false;
     this.historyUpdateMessage = '';
     this.historyRetryEnabled = null;
-    this.loadPreferences();
+  }
+
+  private isCurrent(session: ActiveProfileSession | null): session is ActiveProfileSession {
+    return !!session && this.session === session && this.auth.isActiveProfileSession(session);
+  }
+
+  private async presentDialog(session: ActiveProfileSession, dialog: HTMLIonAlertElement | HTMLIonActionSheetElement) {
+    if (!this.isCurrent(session)) {
+      dialog.remove();
+      return;
+    }
+    this.dialog = dialog;
+    await dialog.present();
+    if (!this.isCurrent(session)) void dialog.dismiss();
   }
 
   themeMode(): 'light' | 'dark' | 'system' {
@@ -112,7 +156,8 @@ export class AccountPreferencesPage {
 
   onPickupLibraryChanged(ev: CustomEvent) {
     const next = (ev?.detail as any)?.value?.toString?.() ?? '';
-    if (!this.preferences || !next || this.saving) return;
+    if (!this.preferences || !next || this.loading || this.saving || this.stale) return;
+    if (ev.target) (ev.target as HTMLIonSelectElement).value = this.preferences.pickup_library;
     if (
       !this.pickupOptions.some(
         (option) => option.code === next && !option.disabled
@@ -122,11 +167,8 @@ export class AccountPreferencesPage {
 
     this.submitUpdate(
       {
-        circ_prefs_changed: true,
+        pickup_library_changed: true,
         pickup_library: next,
-        default_search: this.preferences.default_search,
-        keep_circ_history: this.preferences.keep_circ_history,
-        keep_hold_history: this.preferences.keep_hold_history,
       },
       undefined,
       false
@@ -135,12 +177,11 @@ export class AccountPreferencesPage {
 
   async onKeepCircHistoryToggle(ev: CustomEvent) {
     const checked = !!(ev?.detail as any)?.checked;
-    if (!this.preferences || this.saving) return;
-
-    if (this.ignoreCircHistoryChange) {
-      this.ignoreCircHistoryChange = false;
-      return;
-    }
+    const session = this.session;
+    if (!this.preferences || !this.isCurrent(session)) return;
+    // Ionic doesn't emit ionChange for programmatic resets.
+    if (ev.target) (ev.target as HTMLIonToggleElement).checked = this.preferences.keep_circ_history;
+    if (this.loading || this.stale || this.saving || checked === this.preferences.keep_circ_history) return;
 
     if (!checked) {
       const sheet = await this.actionSheetController.create({
@@ -150,19 +191,17 @@ export class AccountPreferencesPage {
           {
             text: 'Delete Checkout History',
             role: 'destructive',
-            handler: () => this.updateCircHistory(false),
+            handler: () => {
+              if (this.isCurrent(session)) this.updateCircHistory(false);
+            },
           },
           {
             text: 'Close',
             role: 'cancel',
-            handler: () => {
-              this.ignoreCircHistoryChange = true;
-              if (this.preferences) this.preferences.keep_circ_history = true;
-            },
           },
         ],
       });
-      await sheet.present();
+      await this.presentDialog(session, sheet);
       return;
     }
 
@@ -170,8 +209,9 @@ export class AccountPreferencesPage {
   }
 
   updateCircHistory(enabled: boolean) {
-    if (!this.preferences) return;
-    const accountId = this.activeAccountId;
+    const session = this.session;
+    if (!this.preferences || this.loading || this.stale || !this.isCurrent(session)) return;
+    const accountId = session.accountId;
     const username = this.activeUsername;
     const password = this.activePassword;
     if (!accountId || !username || !password || this.saving) return;
@@ -192,13 +232,14 @@ export class AccountPreferencesPage {
               )
             : of(result)
         ),
+        takeUntil(this.accountChange),
         finalize(() => {
-          this.saving = false;
+          if (this.isCurrent(session)) this.saving = false;
         })
       )
       .subscribe({
         next: (result) => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.isCurrent(session)) return;
           this.historyUpdateMessage = result.message;
           const confirmed =
             result.success &&
@@ -216,7 +257,7 @@ export class AccountPreferencesPage {
             void this.refreshPreferencesFromServer();
         },
         error: () => {
-          if (this.auth.snapshot().activeAccountId !== accountId) return;
+          if (!this.isCurrent(session)) return;
           this.historyUpdateMessage =
             'Could not confirm the change in both systems. Please retry.';
           this.historyRetryEnabled = enabled;
@@ -225,6 +266,8 @@ export class AccountPreferencesPage {
   }
 
   async updateUsername() {
+    const session = this.session;
+    if (!this.isCurrent(session) || this.saving || this.loading || this.stale) return;
     const alert = await this.alertController.create({
       header: 'Change Username',
       message: 'Enter your new username and your current password.',
@@ -246,6 +289,7 @@ export class AccountPreferencesPage {
         {
           text: 'Save',
           handler: (values) => {
+            if (!this.isCurrent(session)) return true;
             const username = (values?.username ?? '').toString().trim();
             const currentPassword = (values?.current_password ?? '').toString();
             if (!this.preferences) return false;
@@ -265,7 +309,7 @@ export class AccountPreferencesPage {
               },
               undefined,
               true,
-              () => this.persistUsername(username)
+              () => this.persistUsername(session, username)
             );
 
             return true;
@@ -273,10 +317,12 @@ export class AccountPreferencesPage {
         },
       ],
     });
-    await alert.present();
+    await this.presentDialog(session, alert);
   }
 
   async updateAlias() {
+    const session = this.session;
+    if (!this.isCurrent(session) || this.saving || this.loading || this.stale) return;
     const alert = await this.alertController.create({
       header: 'Change Holdshelf Alias',
       message: 'Enter a new holdshelf alias and your current password.',
@@ -298,6 +344,7 @@ export class AccountPreferencesPage {
         {
           text: 'Save',
           handler: (values) => {
+            if (!this.isCurrent(session)) return true;
             const alias = (values?.hold_shelf_alias ?? '').toString().trim();
             const currentPassword = (values?.current_password ?? '').toString();
             if (!this.preferences) return false;
@@ -324,10 +371,12 @@ export class AccountPreferencesPage {
         },
       ],
     });
-    await alert.present();
+    await this.presentDialog(session, alert);
   }
 
   async updateEmail() {
+    const session = this.session;
+    if (!this.isCurrent(session) || this.saving || this.loading || this.stale) return;
     const alert = await this.alertController.create({
       header: 'Change Email Address',
       message: 'Enter your new email address and your current password.',
@@ -349,6 +398,7 @@ export class AccountPreferencesPage {
         {
           text: 'Save',
           handler: (values) => {
+            if (!this.isCurrent(session)) return true;
             const email = (values?.email ?? '').toString().trim();
             const currentPassword = (values?.current_password ?? '').toString();
             if (!this.preferences) return false;
@@ -374,13 +424,15 @@ export class AccountPreferencesPage {
         },
       ],
     });
-    await alert.present();
+    await this.presentDialog(session, alert);
   }
 
   async updatePassword() {
     const passwordRegex =
       /^(?=.*[A-Za-z])(?=.*\d)[A-Za-z\d!@#$%^&*()\-_=+\[\]{};:'",.<>/?\\|]{7,}$/;
 
+    const session = this.session;
+    if (!this.isCurrent(session) || this.saving || this.loading || this.stale) return;
     const alert = await this.alertController.create({
       header: 'Change Password',
       message: 'Enter your new password twice and your current password.',
@@ -406,6 +458,7 @@ export class AccountPreferencesPage {
         {
           text: 'Save',
           handler: (values) => {
+            if (!this.isCurrent(session)) return true;
             const newPw1 = (values?.new_password1 ?? '').toString();
             const newPw2 = (values?.new_password2 ?? '').toString();
             const currentPassword = (values?.current_password ?? '').toString();
@@ -435,7 +488,7 @@ export class AccountPreferencesPage {
               },
               undefined,
               true,
-              () => this.persistPassword(newPw1)
+              () => this.persistPassword(session, newPw1)
             );
 
             return true;
@@ -444,10 +497,12 @@ export class AccountPreferencesPage {
       ],
     });
 
-    await alert.present();
+    await this.presentDialog(session, alert);
   }
 
   async updatePhoneNotifyNumber() {
+    const session = this.session;
+    if (!this.isCurrent(session) || this.saving || this.loading || this.stale) return;
     const alert = await this.alertController.create({
       header: 'Change Phone Notify Number',
       message: 'Enter a 10-digit phone number for voice notifications.',
@@ -464,6 +519,7 @@ export class AccountPreferencesPage {
         {
           text: 'Save',
           handler: (values) => {
+            if (!this.isCurrent(session)) return true;
             const formatted = this.formatTenDigitPhone(
               values?.phone_notify_number
             );
@@ -481,10 +537,6 @@ export class AccountPreferencesPage {
               {
                 notify_prefs_changed: true,
                 phone_notify_number: formatted,
-                text_notify_number: this.preferences.text_notify_number,
-                email_notify: this.preferences.email_notify,
-                phone_notify: this.preferences.phone_notify,
-                text_notify: this.preferences.text_notify,
               },
               undefined,
               false
@@ -495,10 +547,12 @@ export class AccountPreferencesPage {
       ],
     });
 
-    await alert.present();
+    await this.presentDialog(session, alert);
   }
 
   async updateTextNotifyNumber() {
+    const session = this.session;
+    if (!this.isCurrent(session) || this.saving || this.loading || this.stale) return;
     const alert = await this.alertController.create({
       header: 'Change Text Notify Number',
       message: 'Enter a 10-digit phone number for text notifications.',
@@ -515,6 +569,7 @@ export class AccountPreferencesPage {
         {
           text: 'Save',
           handler: (values) => {
+            if (!this.isCurrent(session)) return true;
             const formatted = this.formatTenDigitPhone(
               values?.text_notify_number
             );
@@ -531,11 +586,7 @@ export class AccountPreferencesPage {
             this.submitUpdate(
               {
                 notify_prefs_changed: true,
-                phone_notify_number: this.preferences.phone_notify_number,
                 text_notify_number: formatted,
-                email_notify: this.preferences.email_notify,
-                phone_notify: this.preferences.phone_notify,
-                text_notify: this.preferences.text_notify,
               },
               undefined,
               false
@@ -546,209 +597,109 @@ export class AccountPreferencesPage {
       ],
     });
 
-    await alert.present();
+    await this.presentDialog(session, alert);
   }
 
   onToggleNotify(
     method: 'email_notify' | 'phone_notify' | 'text_notify',
-    checked: boolean
+    checked: boolean,
+    event?: Event
   ) {
-    if (!this.preferences || this.saving) return;
+    if (!this.preferences || this.loading || this.saving || this.stale) return;
+    if (event?.target) (event.target as HTMLIonToggleElement).checked = this.preferences[method];
 
     this.submitUpdate(
       {
         notify_prefs_changed: true,
-        phone_notify_number: this.preferences.phone_notify_number,
-        text_notify_number: this.preferences.text_notify_number,
-        email_notify:
-          method === 'email_notify' ? checked : this.preferences.email_notify,
-        phone_notify:
-          method === 'phone_notify' ? checked : this.preferences.phone_notify,
-        text_notify:
-          method === 'text_notify' ? checked : this.preferences.text_notify,
+        [method]: checked,
       },
       undefined,
       false
     );
   }
 
-  async loadPreferences(ev?: any) {
-    if (this.loading) {
-      ev?.target?.complete?.();
+  async loadPreferences(ev?: CustomEvent) {
+    const session = this.session;
+    const refresher = ev?.target as HTMLIonRefresherElement | undefined;
+    if (this.loading || this.saving || !this.isCurrent(session)) {
+      void refresher?.complete();
       return;
     }
-
     this.loading = true;
-
     try {
       const active = this.auth.snapshot().activeAccountMeta;
-      if (!active?.id || !active?.username) {
-        this.toast.presentToast('No active account found.');
-        this.loading = false;
-        ev?.target?.complete?.();
+      if (!active || active.id !== session.accountId) return;
+      const password = await this.accounts.getPassword(session.accountId);
+      if (!this.isCurrent(session)) return;
+      if (!password) {
+        this.stale = true;
+        this.toast.presentToast('Could not read saved password for this account.');
         return;
       }
-
-      const pw = await this.accounts.getPassword(active.id);
-      if (!pw) {
-        this.toast.presentToast(
-          'Could not read saved password for this account.'
-        );
-        this.loading = false;
-        ev?.target?.complete?.();
-        return;
-      }
-
       this.activeUsername = active.username;
-      this.activeAccountId = active.id;
-      this.activePassword = pw;
-
-      const cached = await this.prefsService.getCachedPreferences(
-        this.activeAccountId
-      );
-      if (cached) {
-        this.preferences = cached;
-      }
-      const hadCachedPreferences = !!cached;
-
-      this.prefsService
-        .fetchForAccount(
-          this.activeAccountId,
-          this.activeUsername,
-          this.activePassword
-        )
-        .pipe(
-          finalize(() => {
-            this.loading = false;
-            ev?.target?.complete?.();
-          })
-        )
-        .subscribe({
-          next: (res) => {
-            if (!res.token || !res.preferences) {
-              if (!hadCachedPreferences) {
-                this.toast.presentToast('Could not load account preferences.');
-              }
-              return;
-            }
-            this.token = (res.token ?? '').toString().trim();
-            this.preferences = res.preferences;
-            void this.syncUsernameFromPreferences(res.preferences);
-            if (this.activeAccountId && this.token) {
-              void this.prefsService.persistTokenForAccount(
-                this.activeAccountId,
-                this.token
-              );
-            }
-          },
-          error: () => {
-            if (!hadCachedPreferences) {
-              this.toast.presentToast('Could not load account preferences.');
-            }
-          },
-        });
+      this.activePassword = password;
+      const cached = await this.prefsService.getCachedPreferences(active.id);
+      if (!this.isCurrent(session)) return;
+      if (cached) this.preferences = cached;
+      await this.refreshPreferencesFromServer();
     } catch {
-      this.loading = false;
-      ev?.target?.complete?.();
-      this.toast.presentToast('Could not load account preferences.');
+      if (this.isCurrent(session)) {
+        this.stale = true;
+        this.toast.presentToast('Could not load account preferences.');
+      }
+    } finally {
+      if (this.isCurrent(session)) this.loading = false;
+      void refresher?.complete();
     }
   }
 
-  private submitUpdate(
+  private async submitUpdate(
     values: Record<string, string | number | boolean>,
     successToast?: string,
-    showDefaultSuccessToast: boolean = true,
-    onSuccess?: () => void
+    showDefaultSuccessToast = true,
+    onSuccess?: () => Promise<void>
   ) {
-    if (!this.activeAccountId || !this.activeUsername || !this.activePassword) {
-      this.toast.presentToast(
-        'Missing account credentials. Pull to refresh and try again.'
-      );
-      return;
-    }
-    if (this.saving) return;
-
+    const session = this.session;
+    if (!this.isCurrent(session) || this.saving || this.loading || this.stale ||
+        !this.activeUsername || !this.activePassword) return;
     this.saving = true;
-
-    this.prefsService
-      .updateForAccount(
-        this.activeAccountId,
-        this.activeUsername,
-        this.activePassword,
-        this.token,
-        values
-      )
-      .pipe(finalize(() => (this.saving = false)))
-      .subscribe({
-        next: (res) => {
-          if (!res.success) {
-            this.toast.presentToast(
-              res.message || 'Could not update preferences.'
-            );
-            return;
-          }
-
-          const freshToken = (res.token ?? '').toString().trim();
-          if (freshToken) {
-            this.token = freshToken;
-          }
-
-          if (res.preferences) {
-            this.preferences = res.preferences;
-            void this.syncUsernameFromPreferences(res.preferences);
-            if (this.activeAccountId) {
-              void this.prefsService.persistPreferencesForAccount(
-                this.activeAccountId,
-                res.preferences
-              );
-            }
-          }
-          if (this.activeAccountId && this.token) {
-            void this.prefsService.persistTokenForAccount(
-              this.activeAccountId,
-              this.token
-            );
-          }
-
-          if (onSuccess) onSuccess();
-          void this.refreshTokenFromCache();
-          void this.refreshPreferencesFromServer();
-
-          if (successToast) {
-            this.toast.presentToast(successToast);
-          } else if (showDefaultSuccessToast && res.message) {
-            this.toast.presentToast(res.message);
-          }
-        },
-        error: () => this.toast.presentToast('Could not update preferences.'),
-      });
-  }
-
-  private async persistUsername(newUsername: string) {
-    await this.auth.updateActiveAccountUsername(newUsername);
-    if (this.preferences) {
-      this.preferences = {
-        ...this.preferences,
-        username: newUsername,
-      };
+    try {
+      const result = await firstValueFrom(this.prefsService.updateForAccount(
+        session.accountId, this.activeUsername, this.activePassword, this.token, values
+      ));
+      // A confirmed password change still belongs to this account if the
+      // user navigates away, but never to a later login or another account.
+      if (!this.auth.isActiveProfileSession(session)) return;
+      if (result.success) await onSuccess?.();
+      if (!this.isCurrent(session)) return;
+      if (!result.success) {
+        this.toast.presentToast(result.message || 'Could not update preferences.');
+      } else {
+        if (result.token) this.token = result.token;
+        if (successToast || (showDefaultSuccessToast && result.message)) {
+          this.toast.presentToast(successToast || result.message);
+        }
+      }
+      await this.refreshPreferencesFromServer();
+    } catch {
+      if (!this.isCurrent(session)) return;
+      this.toast.presentToast('Could not confirm the update. Check your settings before trying again.');
+      if (!onSuccess) await this.refreshPreferencesFromServer();
+      else this.stale = true;
+    } finally {
+      if (this.isCurrent(session)) this.saving = false;
     }
-    this.activeUsername = newUsername;
   }
 
-  private async syncUsernameFromPreferences(
-    preferences: AccountPreferences | null
-  ) {
-    const nextUsername = (preferences?.username ?? '').toString().trim();
-    if (!nextUsername || nextUsername === this.activeUsername) return;
-    await this.auth.updateActiveAccountUsername(nextUsername);
-    this.activeUsername = nextUsername;
+  private async persistUsername(session: ActiveProfileSession, username: string) {
+    if (!this.auth.isActiveProfileSession(session)) return;
+    await this.auth.updateActiveAccountUsername(username);
+    if (this.isCurrent(session)) this.activeUsername = username;
   }
 
-  private async persistPassword(newPassword: string) {
-    const snap = this.auth.snapshot();
-    if (!snap.activeAccountMeta) return;
-    await this.accounts.setPassword(snap.activeAccountMeta.id, newPassword);
-    this.activePassword = newPassword;
+  private async persistPassword(session: ActiveProfileSession, password: string) {
+    await this.auth.updatePasswordForSession(session, password);
+    if (this.isCurrent(session)) this.activePassword = password;
   }
 
   private formatTenDigitPhone(value: any): string | null {
@@ -757,42 +708,27 @@ export class AccountPreferencesPage {
     return digits.replace(/^(\d{3})(\d{3})(\d{4})$/, '$1-$2-$3');
   }
 
-  private async refreshTokenFromCache() {
-    if (!this.activeAccountId) return;
-    const token = await this.prefsService.getCachedToken(this.activeAccountId);
-    const t = (token ?? '').toString().trim();
-    if (t) this.token = t;
-  }
-
   private async refreshPreferencesFromServer() {
-    if (!this.activeAccountId || !this.activeUsername || !this.activePassword)
-      return;
-
-    this.prefsService
-      .fetchForAccount(
-        this.activeAccountId,
-        this.activeUsername,
-        this.activePassword
-      )
-      .subscribe({
-        next: (res) => {
-          if (!res?.preferences) return;
-          this.token = (res.token ?? '').toString().trim() || this.token;
-          this.preferences = res.preferences;
-          void this.syncUsernameFromPreferences(res.preferences);
-          if (this.activeAccountId && this.token) {
-            void this.prefsService.persistTokenForAccount(
-              this.activeAccountId,
-              this.token
-            );
-          }
-          if (this.activeAccountId) {
-            void this.prefsService.persistPreferencesForAccount(
-              this.activeAccountId,
-              res.preferences
-            );
-          }
-        },
-      });
+    const session = this.session;
+    if (!this.isCurrent(session)) return;
+    this.loading = true;
+    try {
+      const result = await firstValueFrom(this.prefsService.fetchForAccount(
+        session.accountId, this.activeUsername, this.activePassword
+      ).pipe(takeUntil(this.accountChange)));
+      if (!this.isCurrent(session)) return;
+      this.token = result.token;
+      this.preferences = result.preferences;
+      this.stale = false;
+      const username = result.preferences.username?.trim();
+      if (username && username !== this.activeUsername) await this.persistUsername(session, username);
+    } catch {
+      if (this.isCurrent(session)) {
+        this.stale = true;
+        if (!this.preferences) this.toast.presentToast('Could not load account preferences.');
+      }
+    } finally {
+      if (this.isCurrent(session)) this.loading = false;
+    }
   }
 }

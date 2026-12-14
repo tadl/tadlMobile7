@@ -114,7 +114,7 @@ export class HistoryService {
             map(
               (r: any) =>
                 ({
-                  success: !!r?.success,
+                  success: r?.success === true,
                   items: Array.isArray(r?.readingHistory)
                     ? (r.readingHistory as AspenReadingHistoryItem[]).map(
                         (item) => this.normalizeHistoryItem(item)

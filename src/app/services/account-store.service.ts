@@ -21,7 +21,7 @@ export class AccountStoreService {
   private readonly activeAccountKey = backendStorageKey('accounts:active');
   private readonly profileCachePrefix = backendStorageKey('accounts:profile:');
   private readonly passwordPrefix = backendStorageKey('accounts:password:');
-  private passwordCache = new Map<string, string | null>();
+  private passwordCache = new Map<string, string>();
   private passwordLoads = new Map<string, Promise<string | null>>();
 
   // ---------- Accounts index (Preferences) ----------
@@ -112,20 +112,19 @@ export class AccountStoreService {
     const existingLoad = this.passwordLoads.get(accountId);
     if (existingLoad) return existingLoad;
 
-    const load = (async () => {
-      try {
-        const res = await SecureStoragePlugin.get({ key: this.passwordPrefix + accountId });
-        const value = res?.value ?? null;
-        this.passwordCache.set(accountId, value);
-        return value;
-      } catch {
-        this.passwordCache.set(accountId, null);
-        return null;
-      } finally {
-        this.passwordLoads.delete(accountId);
-      }
-    })();
-
+    const load: Promise<string | null> = SecureStoragePlugin.get({ key: this.passwordPrefix + accountId })
+      .then(({ value }) => {
+        // A later save, removal or sign-out supersedes this read.
+        if (this.passwordLoads.get(accountId) !== load) {
+          return this.passwordCache.get(accountId) ?? null;
+        }
+        if (value) this.passwordCache.set(accountId, value);
+        return value || null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (this.passwordLoads.get(accountId) === load) this.passwordLoads.delete(accountId);
+      });
     this.passwordLoads.set(accountId, load);
     return load;
   }
@@ -277,7 +276,8 @@ export class AccountStoreService {
     await Preferences.set({ key: this.accountsIndexKey, value: JSON.stringify(normalized) });
 
     for (const duplicateId of duplicateIds) {
-      if (!duplicateId) continue;
+      // Repeated index entries may still point to the surviving account.
+      if (!duplicateId || seenIds.has(duplicateId)) continue;
       await this.deletePassword(duplicateId);
       await this.clearCachedProfile(duplicateId);
       const active = await this.getActiveAccountId();
@@ -300,31 +300,23 @@ export class AccountStoreService {
     return null;
   }
 
-  private sanitizeProfile(profile: any): any {
-    return this.deepStripSensitiveFields(profile);
-  }
-
-  private deepStripSensitiveFields(value: any): any {
-    if (Array.isArray(value)) {
-      return value.map((item) => this.deepStripSensitiveFields(item));
+  // Persist only the fields used by offline cards, the welcome screen and
+  // circulation counters. Never copy linked profiles, session or contact data.
+  private sanitizeProfile(profile: unknown): Record<string, string | number> | null {
+    if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return null;
+    const result: Record<string, string | number> = {};
+    const fields = [
+      'id', 'unique_ils_id', 'ils_barcode', 'ils_username', 'username',
+      'firstname', 'lastname', 'displayName', 'fullname', 'numLists',
+      'numCheckedOut', 'numCheckedOutIls', 'checkouts', 'numOverdue',
+      'numHolds', 'numHoldsIls', 'holds', 'numHoldsAvailable',
+      'numHoldsAvailableIls', 'holds_ready', 'numHoldsRequested',
+      'numHoldsRequestedIls', 'finesVal', 'fines',
+    ];
+    for (const key of fields) {
+      const value = (profile as Record<string, unknown>)[key];
+      if (typeof value === 'string' || typeof value === 'number') result[key] = value;
     }
-
-    if (!value || typeof value !== 'object') {
-      return value;
-    }
-
-    const out: Record<string, any> = {};
-    for (const [key, v] of Object.entries(value)) {
-      const normalized = key.toLowerCase();
-      if (
-        normalized.includes('password') ||
-        normalized === 'pwd' ||
-        normalized === 'passwd'
-      ) {
-        continue;
-      }
-      out[key] = this.deepStripSensitiveFields(v);
-    }
-    return out;
+    return Object.keys(result).length ? result : null;
   }
 }

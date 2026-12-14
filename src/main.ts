@@ -74,6 +74,7 @@ import {
 
 import { routes } from './app/app.routes';
 import { AppComponent } from './app/app.component';
+import { AppCacheService } from './app/services/app-cache.service';
 import { AppConfigService } from './app/services/app-config.service';
 import { AspenApiParamsInterceptor } from './app/services/aspen-api-params.interceptor';
 import { LoadingInterceptor } from './app/services/loading.interceptor';
@@ -123,6 +124,9 @@ addIcons({
 bootstrapApplication(AppComponent, {
   providers: [
     provideZoneChangeDetection(),
+    provideAppInitializer(() => inject(AppCacheService)
+      .removeByPrefixes(['preferences:token:', 'preferences:data:'])
+      .catch(() => { /* Legacy values are never read, retry cleanup at next start. */ })),
     provideAppInitializer(() => inject(AppConfigService).initialize()),
     { provide: RouteReuseStrategy, useClass: IonicRouteStrategy },
 

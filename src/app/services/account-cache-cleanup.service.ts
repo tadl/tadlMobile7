@@ -20,6 +20,8 @@ export class AccountCacheCleanupService {
         `accounts:holds:${id}`,
         `checkouts:${id}`,
         `history:${id}:`,
+        `featured:categories:${id}:`,
+        `featured:category:${id}:`,
         `lists:user:${id}`,
         `lists:titles:${id}:`,
         `preferences:token:${id}`,

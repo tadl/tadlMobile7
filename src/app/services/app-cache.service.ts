@@ -10,6 +10,14 @@ interface CacheEnvelope<T> {
 @Injectable({ providedIn: 'root' })
 export class AppCacheService {
   private readonly prefix = backendStorageKey('cache:v1:');
+  // Session tokens and preference forms must never go into UserDefaults or
+  // SharedPreferences. Retain the same ordering and cleanup as durable keys.
+  private readonly sessionValues = new Map<string, string>();
+
+  private inMemoryOnly(key: string): boolean {
+    return key.startsWith('preferences:token:') || key.startsWith('preferences:data:');
+  }
+
   private readonly maxValueBytes = 1_000_000;
   private readonly lastSerializedByKey = new Map<string, string>();
   private readonly operationsByKey = new Map<string, Promise<void>>();
@@ -19,6 +27,10 @@ export class AppCacheService {
     const cacheKey = this.cacheKey(key);
     return this.inKeyOrder(cacheKey, async () => {
       try {
+        if (this.inMemoryOnly(key)) {
+          const current = this.sessionValues.get(cacheKey);
+          return current ? JSON.parse(current) as T : null;
+        }
         const { value } = await Preferences.get({ key: cacheKey });
         if (!value) {
           this.lastSerializedByKey.delete(cacheKey);
@@ -43,6 +55,10 @@ export class AppCacheService {
     // Capture the supplied value now, before a caller can mutate it while queued.
     const serializedEnvelope = JSON.stringify({ updatedAt: Date.now(), value: value ?? null });
     await this.inKeyOrder(cacheKey, async () => {
+      if (this.inMemoryOnly(key)) {
+        this.sessionValues.set(cacheKey, serializedValue);
+        return;
+      }
       if (this.lastSerializedByKey.get(cacheKey) === serializedValue) return;
       if (this.byteLength(serializedEnvelope) > this.maxValueBytes) {
         await Preferences.remove({ key: cacheKey });
@@ -57,6 +73,7 @@ export class AppCacheService {
   async remove(key: string): Promise<void> {
     const cacheKey = this.cacheKey(key);
     await this.inKeyOrder(cacheKey, async () => {
+      this.sessionValues.delete(cacheKey);
       await Preferences.remove({ key: cacheKey });
       this.lastSerializedByKey.delete(cacheKey);
     });
@@ -75,6 +92,9 @@ export class AppCacheService {
     const cleanup = previousCleanup.then(async () => {
       // Include keys whose writes are still pending and not yet listed on disk.
       await Promise.all(pending.map(([, operation]) => operation));
+      for (const key of this.sessionValues.keys()) {
+        if (matches(key)) this.sessionValues.delete(key);
+      }
       const { keys } = await Preferences.keys();
       const toRemove = new Set([
         ...(keys ?? []).filter(matches),

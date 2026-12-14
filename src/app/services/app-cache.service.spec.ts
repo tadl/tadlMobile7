@@ -38,6 +38,22 @@ describe('AppCache storage ordering', () => {
     cache = new AppCacheService();
   });
 
+  it('purges legacy credentials and keeps new tokens and form data out of Preferences', async () => {
+    for (const prefix of ['preferences:token:', 'preferences:data:']) {
+      const key = prefix + 'synthetic';
+      stored.set(storageKey(key), JSON.stringify('old'));
+      expect(await cache.read(key)).toBeNull();
+      await cache.removeByPrefixes([prefix]);
+      expect(stored.has(storageKey(key))).toBeFalse();
+      await cache.write(key, 'session-only');
+      expect(await cache.read(key)).toBe('session-only');
+      expect(stored.has(storageKey(key))).toBeFalse();
+      await cache.removeByPrefixes([key]);
+      expect(await cache.read(key)).toBeNull();
+    }
+    expect(set).not.toHaveBeenCalled();
+  });
+
   it('persists the newest value even when it equals the value before a pending write', fakeAsync(() => {
     void cache.write('holds:a', []);
     flushMicrotasks();

@@ -36,10 +36,10 @@ describe('Account preferences search location', () => {
 
     const submit = spyOn(page as unknown as { submitUpdate: (...args: unknown[]) => void }, 'submitUpdate');
     page.onPickupLibraryChanged(new CustomEvent('ionChange', { detail: { value: page.pickupOptions[0].code } }));
-    expect(submit).toHaveBeenCalledWith(jasmine.objectContaining({
+    expect(submit).toHaveBeenCalledWith({
       pickup_library: page.pickupOptions[0].code,
-      default_search: 'synthetic-search-location',
-    }), undefined, false);
+      pickup_library_changed: true,
+    }, undefined, false);
     fixture.destroy();
   });
 });

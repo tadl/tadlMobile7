@@ -82,7 +82,7 @@
         [interfaceOptions]="pickupInterfaceOptions"
         aria-label="Pickup library"
         [value]="preferences.pickup_library"
-        [disabled]="saving"
+        [disabled]="saving || loading || stale"
         (ionChange)="onPickupLibraryChanged($event)"
       >
         @for (opt of pickupOptions; track opt.code) {
@@ -96,14 +96,14 @@
         slot="end"
         aria-label="Keep circulation history"
         [checked]="preferences.keep_circ_history"
-        [disabled]="saving"
+        [disabled]="saving || loading || stale"
         (ionChange)="onKeepCircHistoryToggle($event)"
       ></ion-toggle>
     </ion-item>
     @if (historyUpdateMessage) {
     <ion-item>
       <ion-label class="ion-text-wrap" role="status">{{ historyUpdateMessage }}</ion-label>
-      @if (historyRetryEnabled !== null && !saving) {
+      @if (historyRetryEnabled !== null && !saving && !loading && !stale) {
       <ion-button slot="end" (click)="updateCircHistory(historyRetryEnabled)">Retry</ion-button>
       }
     </ion-item>
@@ -118,24 +118,24 @@
     <ion-item
       button
       detail="true"
-      [disabled]="saving"
+      [disabled]="saving || loading || stale"
       (click)="updateUsername()"
     >
       <ion-label>Username</ion-label>
       <ion-note slot="end">{{ preferences.username }}</ion-note>
     </ion-item>
-    <ion-item button detail="true" [disabled]="saving" (click)="updateAlias()">
+    <ion-item button detail="true" [disabled]="saving || loading || stale" (click)="updateAlias()">
       <ion-label>Holdshelf Alias</ion-label>
       <ion-note slot="end">{{ preferences.hold_shelf_alias }}</ion-note>
     </ion-item>
-    <ion-item button detail="true" [disabled]="saving" (click)="updateEmail()">
+    <ion-item button detail="true" [disabled]="saving || loading || stale" (click)="updateEmail()">
       <ion-label>Email Address</ion-label>
       <ion-note slot="end">{{ preferences.email }}</ion-note>
     </ion-item>
     <ion-item
       button
       detail="true"
-      [disabled]="saving"
+      [disabled]="saving || loading || stale"
       (click)="updatePassword()"
     >
       <ion-label>Password</ion-label>
@@ -150,7 +150,7 @@
     <ion-item
       button
       detail="true"
-      [disabled]="saving"
+      [disabled]="saving || loading || stale"
       (click)="updatePhoneNotifyNumber()"
     >
       <ion-label>Phone Notify Number</ion-label>
@@ -159,7 +159,7 @@
     <ion-item
       button
       detail="true"
-      [disabled]="saving"
+      [disabled]="saving || loading || stale"
       (click)="updateTextNotifyNumber()"
     >
       <ion-label>Text Notify Number</ion-label>
@@ -171,8 +171,8 @@
         slot="end"
         aria-label="Email notifications"
         [checked]="preferences.email_notify"
-        [disabled]="saving"
-        (ionChange)="onToggleNotify('email_notify', $event.detail.checked)"
+        [disabled]="saving || loading || stale"
+        (ionChange)="onToggleNotify('email_notify', $event.detail.checked, $event)"
       ></ion-toggle>
     </ion-item>
     <ion-item>
@@ -181,8 +181,8 @@
         slot="end"
         aria-label="Phone notifications"
         [checked]="preferences.phone_notify"
-        [disabled]="saving"
-        (ionChange)="onToggleNotify('phone_notify', $event.detail.checked)"
+        [disabled]="saving || loading || stale"
+        (ionChange)="onToggleNotify('phone_notify', $event.detail.checked, $event)"
       ></ion-toggle>
     </ion-item>
     <ion-item>
@@ -191,11 +191,15 @@
         slot="end"
         aria-label="Text notifications"
         [checked]="preferences.text_notify"
-        [disabled]="saving"
-        (ionChange)="onToggleNotify('text_notify', $event.detail.checked)"
+        [disabled]="saving || loading || stale"
+        (ionChange)="onToggleNotify('text_notify', $event.detail.checked, $event)"
       ></ion-toggle>
     </ion-item>
   </ion-list>
+  } @if (stale && preferences) {
+  <ion-item>
+    <ion-label class="ion-text-wrap" role="status">Settings may be out of date. Pull to refresh before editing.</ion-label>
+  </ion-item>
   } @if (loading && !preferences) {
   <ion-item>
     <ion-label>Loading account preferences...</ion-label>

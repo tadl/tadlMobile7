@@ -24,7 +24,12 @@ export class CacheWarmService {
 
   private readonly warmThrottleMs = 5 * 60 * 1000;
   private lastWarmAt = 0;
-  private lastWarmAccountId: string | null = null;
+  private lastWarmSession: ActiveProfileSession | null = null;
+
+  private isCurrent(session: ActiveProfileSession): boolean {
+    const current = this.auth.captureActiveProfileSession();
+    return current?.accountId === session.accountId && current.revision === session.revision;
+  }
 
   warmForActiveAccount(): void {
     const snap = this.auth.snapshot();
@@ -35,30 +40,29 @@ export class CacheWarmService {
 
     const now = Date.now();
     if (
-      this.lastWarmAccountId === accountId &&
+      this.lastWarmSession?.accountId === accountId && this.lastWarmSession.revision === session.revision &&
       now - this.lastWarmAt < this.warmThrottleMs
     ) {
       return;
     }
     this.lastWarmAt = now;
-    this.lastWarmAccountId = accountId;
+    this.lastWarmSession = session;
 
     // Keep account warm-up cheap: profile gives us counts/badges without pulling
     // the full holds/checkouts/fines/lists payloads up front.
     void this.safeRun(async () => {
       const password = await this.accounts.getPassword(accountId);
-      if (!password) return;
+      if (!password || !this.isCurrent(session)) {
+        if (this.lastWarmSession === session) this.lastWarmSession = null;
+        return;
+      }
       const warmed = await this.warmFromBundledEndpoint(session, username, password);
       if (warmed) return;
 
-      const currentSession = this.auth.captureActiveProfileSession();
-      const accountStillActive = currentSession?.accountId === session.accountId &&
-        currentSession.revision === session.revision;
+      if (!this.isCurrent(session)) return;
       await Promise.all([
-        ...(accountStillActive ? [
-          this.settle(lastValueFrom(this.auth.refreshActiveProfile())),
-          this.settle(lastValueFrom(this.lists.fetchUserLists())),
-        ] : []),
+        this.settle(lastValueFrom(this.auth.refreshActiveProfile())),
+        this.settle(lastValueFrom(this.lists.fetchUserLists())),
         this.settle(this.warmPreferencesForAccount(accountId, username, password)),
         this.settle(lastValueFrom(this.locations.getLocations())),
       ]);
@@ -114,17 +118,19 @@ export class CacheWarmService {
     if (!raw?.ok) return false;
 
     const profile = raw?.userapi?.result?.profile;
-    if (raw?.userapi?.result?.success === true && profile && typeof profile === 'object' && !Array.isArray(profile)) {
-      await this.auth.commitProfileForSession(session, profile);
+    if (raw?.userapi?.result?.success === true && profile && typeof profile === 'object' && !Array.isArray(profile) && Object.keys(profile).length) {
+      if (!await this.auth.commitProfileForSession(session, profile)) return true;
     }
 
+    if (!this.isCurrent(session)) return true;
     const listResult = raw?.listapi?.result;
     const rawLists = listResult?.lists;
-    if (listResult?.success && Array.isArray(rawLists)) {
+    if (listResult?.success === true && Array.isArray(rawLists)) {
       const lists = rawLists as AspenUserList[];
       await this.cache.write(`lists:user:${accountId}`, lists);
     }
 
+    if (!this.isCurrent(session)) return true;
     const payload = this.preferences.parsePayload(raw?.preferences);
     if (payload) {
       await Promise.allSettled([

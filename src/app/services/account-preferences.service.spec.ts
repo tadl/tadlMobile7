@@ -5,6 +5,7 @@ import {
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
 
+import { AuthService } from './auth.service';
 import { Globals } from '../globals';
 import {
   AccountPreferencesService,
@@ -39,6 +40,9 @@ describe('Account preference hydration', () => {
           provide: Globals,
           useValue: { aspen_api_base: 'https://example.org/API' },
         },
+        { provide: AuthService, useValue: {
+          captureActiveProfileSession: () => ({ accountId: 'synthetic-account', revision: 1 }),
+        } },
         { provide: AppCacheService, useValue: cache },
       ],
     });
@@ -47,6 +51,44 @@ describe('Account preference hydration', () => {
   });
 
   afterEach(() => http.verify());
+
+  it('sends credentials, token and changes only in the form body and never replays a timeout', () => {
+    service.fetchByCredentials('synthetic-user', 'synthetic-password').subscribe();
+    const read = http.expectOne('https://example.org/API/Preferences');
+    expect(read.request.method).toBe('POST');
+    expect(read.request.body.get('username')).toBe('synthetic-user');
+    expect(read.request.body.get('password')).toBe('synthetic-password');
+    read.flush(fixture());
+
+    const error = jasmine.createSpy();
+    service.updateForAccount('synthetic-account', 'synthetic-user', 'synthetic-password',
+      'synthetic-token', { current_password: 'synthetic-password', new_password: 'another-example' }
+    ).subscribe({ error });
+    const write = http.expectOne('https://example.org/API/Preferences/update_preferences');
+    expect(write.request.method).toBe('POST');
+    expect(write.request.body.get('token')).toBe('synthetic-token');
+    expect(write.request.body.get('new_password')).toBe('another-example');
+    expect(write.request.body.get('current_password')).toBe('synthetic-password');
+    write.error(new ProgressEvent('timeout'));
+    expect(error).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires a confirmed write and checks every message on both response layers', () => {
+    const ok = { success: 'Updated.' };
+    const error = { error: 'Could not confirm.' };
+    for (const response of [fixture(), { ...fixture(), messages: [ok, error] },
+      { result: { ...fixture(), messages: [ok] }, messages: [error] },
+      { success: false, messages: [ok] }, { error: 'Rejected', messages: [ok] }]) {
+      let result: boolean | undefined;
+      service.updateByToken('synthetic-token', {}).subscribe(value => result = value.success);
+      http.expectOne('https://example.org/API/Preferences/update_preferences').flush(response);
+      expect(result).toBeFalse();
+    }
+    let success: boolean | undefined;
+    service.updateByToken('synthetic-token', {}).subscribe(value => success = value.success);
+    http.expectOne('https://example.org/API/Preferences/update_preferences').flush({ messages: [ok] });
+    expect(success).toBeTrue();
+  });
 
   it('accepts raw and wrapped preferences and explicit unset defaults', () => {
     expect(service.parsePayload(fixture())?.preferences.pickup_library).toBe(

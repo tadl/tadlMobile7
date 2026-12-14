@@ -1,5 +1,5 @@
 import { TestBed, fakeAsync, tick } from '@angular/core/testing';
-import { of } from 'rxjs';
+import { of, Subject } from 'rxjs';
 import { ModalController, ActionSheetController, AlertController } from '@ionic/angular/lazy';
 import { CheckoutHistoryPage } from '../pages/checkout-history/checkout-history.page';
 import { AccountPreferencesPage } from '../pages/account-preferences/account-preferences.page';
@@ -17,8 +17,10 @@ describe('Coordinated history UI', () => {
   let settings: jasmine.SpyObj<HistorySettingsService>;
   let prefs: jasmine.SpyObj<AccountPreferencesService>;
   let snapshot: any;
+  let changes: Subject<void>;
 
   beforeEach(() => {
+    changes = new Subject();
     snapshot = { isLoggedIn: true, activeAccountId: 'synthetic-account' };
     history = jasmine.createSpyObj('HistoryService', ['fetchReadingHistoryPage']);
     settings = jasmine.createSpyObj('HistorySettingsService', ['update', 'status']);
@@ -26,7 +28,12 @@ describe('Coordinated history UI', () => {
     prefs.persistPreferencesForAccount.and.resolveTo();
     TestBed.configureTestingModule({ providers: [
       { provide: Globals, useValue: { legacyPickupLibraryToAspenLocationId: {} } },
-      { provide: AuthService, useValue: { snapshot: () => snapshot } },
+      { provide: AuthService, useValue: {
+        snapshot: () => snapshot,
+        authState: () => changes,
+        captureActiveProfileSession: () => ({ accountId: snapshot.activeAccountId, revision: 1 }),
+        isActiveProfileSession: (session: {accountId: string}) => snapshot.activeAccountId === session.accountId,
+      } },
       { provide: AccountStoreService, useValue: {} },
       { provide: AccountPreferencesService, useValue: prefs },
       { provide: HistoryService, useValue: history },
@@ -38,6 +45,33 @@ describe('Coordinated history UI', () => {
       { provide: AlertController, useValue: {} },
     ] });
   });
+
+  it('retries a transient failed login exactly once without the cache', () => {
+    history.fetchReadingHistoryPage.and.returnValue(of({
+      success: false, items: [], totalResults: 0, pageCurrent: 1, pageTotal: 1,
+      sort: 'checkedOut', message: 'Login unsuccessful',
+    }));
+    const page = TestBed.runInInjectionContext(() => new CheckoutHistoryPage());
+    page.ionViewWillEnter();
+    expect(history.fetchReadingHistoryPage.calls.allArgs().map(args => args[4])).toEqual([true, false]);
+    expect(page.loading).toBeFalse();
+    page.ionViewDidLeave();
+  });
+
+  it('stops polling and clears the history message on an account switch', fakeAsync(() => {
+    history.fetchReadingHistoryPage.and.returnValue(of({
+      success: true, items: [], totalResults: 0, pageCurrent: 1, pageTotal: 1,
+      sort: 'checkedOut', historyStatus: 'pending', message: 'Importing.',
+    }));
+    const page = TestBed.runInInjectionContext(() => new CheckoutHistoryPage());
+    page.ionViewWillEnter();
+    snapshot.activeAccountId = 'another-account';
+    changes.next();
+    tick(5000);
+    expect(history.fetchReadingHistoryPage).toHaveBeenCalledTimes(1);
+    expect(page.historyMessage).toBe('');
+    expect(page.loading).toBeFalse();
+  }));
 
   it('shows import status and stops polling when the history view is left', fakeAsync(() => {
     history.fetchReadingHistoryPage.and.returnValue(of({
@@ -92,7 +126,7 @@ describe('Coordinated history UI', () => {
     );
     const page = TestBed.runInInjectionContext(() => new AccountPreferencesPage());
     Object.assign(page as any, {
-      activeAccountId: 'synthetic-account', activeUsername: 'synthetic-user',
+      session: { accountId: 'synthetic-account', revision: 1 }, activeUsername: 'synthetic-user',
       activePassword: 'synthetic-password', preferences: { keep_circ_history: true },
     });
     spyOn<any>(page, 'refreshPreferencesFromServer').and.resolveTo();
@@ -113,7 +147,7 @@ describe('Coordinated history UI', () => {
     }));
     const page = TestBed.runInInjectionContext(() => new AccountPreferencesPage());
     Object.assign(page as any, {
-      activeAccountId: 'synthetic-account', activeUsername: 'synthetic-user',
+      session: { accountId: 'synthetic-account', revision: 1 }, activeUsername: 'synthetic-user',
       activePassword: 'synthetic-password', preferences: { keep_circ_history: true },
     });
     spyOn<any>(page, 'refreshPreferencesFromServer').and.resolveTo();
@@ -135,7 +169,7 @@ describe('Coordinated history UI', () => {
     }));
     const page = TestBed.runInInjectionContext(() => new AccountPreferencesPage());
     Object.assign(page, {
-      activeAccountId: 'synthetic-account', activeUsername: 'synthetic-user',
+      session: { accountId: 'synthetic-account', revision: 1 }, activeUsername: 'synthetic-user',
       activePassword: 'synthetic-password', preferences: { keep_circ_history: true },
     });
     spyOn<any>(page, 'refreshPreferencesFromServer').and.resolveTo();

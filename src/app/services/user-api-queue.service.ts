@@ -14,17 +14,16 @@ export class UserApiQueueService {
       const current = new Promise<void>((resolve) => {
         release = resolve;
       });
-      const nextTail = previous.catch(() => {}).then(() => current);
+      const nextTail = previous.then(() => current);
       this.tails.set(queueKey, nextTail);
 
-      return from(previous.catch(() => {})).pipe(
+      // A cancelled waiter can finish before the request ahead of it.
+      void nextTail.then(() => {
+        if (this.tails.get(queueKey) === nextTail) this.tails.delete(queueKey);
+      });
+      return from(previous).pipe(
         switchMap(() => factory()),
-        finalize(() => {
-          release();
-          if (this.tails.get(queueKey) === nextTail) {
-            this.tails.delete(queueKey);
-          }
-        }),
+        finalize(release),
       );
     });
   }

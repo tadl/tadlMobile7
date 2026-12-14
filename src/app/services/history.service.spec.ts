@@ -11,6 +11,7 @@ import {
 } from '@angular/common/http/testing';
 import { ModalController } from '@ionic/angular/lazy';
 
+import { of } from 'rxjs';
 import { Globals } from '../globals';
 import { CheckoutHistoryPage } from '../pages/checkout-history/checkout-history.page';
 import { AccountStoreService } from './account-store.service';
@@ -46,6 +47,9 @@ describe('First-login checkout history import', () => {
         {
           provide: AuthService,
           useValue: {
+            authState: () => of({}),
+            captureActiveProfileSession: () => ({ accountId: 'synthetic-account', revision: 1 }),
+            isActiveProfileSession: () => true,
             snapshot: () => ({
               isLoggedIn: true,
               activeAccountId: 'synthetic-account',

@@ -305,7 +305,7 @@ describe('CacheWarm first account hydration', () => {
     };
   }
 
-  it('keeps a delayed bundle and preference fallback tied to the original account after switching', fakeAsync(() => {
+  it('does not write private data or send a fallback after switching', fakeAsync(() => {
     const request = warmRequest();
     switchAccount();
     request.flush({
@@ -318,11 +318,7 @@ describe('CacheWarm first account hydration', () => {
     );
     expect(accounts.cacheProfile).not.toHaveBeenCalled();
     expect(auth.applyActiveProfile).not.toHaveBeenCalled();
-    expect(preferences.fetchForAccount).toHaveBeenCalledOnceWith(
-      'synthetic-account',
-      'synthetic-user',
-      'synthetic-password'
-    );
+    expect(preferences.fetchForAccount).not.toHaveBeenCalled();
   }));
 
   it('awaits the guarded profile commit before continuing bundle hydration', fakeAsync(() => {
@@ -345,27 +341,20 @@ describe('CacheWarm first account hydration', () => {
     finishProfile();
     flushMicrotasks();
     expect(auth.applyActiveProfile).not.toHaveBeenCalled();
-    expect(preferences.persistPreferencesForAccount).toHaveBeenCalledOnceWith(
-      'synthetic-account',
-      prefs
-    );
+    expect(preferences.persistPreferencesForAccount).not.toHaveBeenCalled();
   }));
 
-  it('keeps a failed bundle fallback on the original account without refreshing the new active account', fakeAsync(() => {
+  it('skips all private fallbacks after switching', fakeAsync(() => {
     const request = warmRequest();
     switchAccount();
     request.flush('Unavailable', { status: 503, statusText: 'Unavailable' });
     flushMicrotasks();
-    expect(preferences.fetchForAccount).toHaveBeenCalledOnceWith(
-      'synthetic-account',
-      'synthetic-user',
-      'synthetic-password'
-    );
+    expect(preferences.fetchForAccount).not.toHaveBeenCalled();
     expect(auth.refreshActiveProfile).not.toHaveBeenCalled();
     expect(lists.fetchUserLists).not.toHaveBeenCalled();
   }));
 
-  it('captures credentials before an account switch while their secure-storage read is pending', fakeAsync(() => {
+  it('stops before sending credentials if account changes during secure-storage read', fakeAsync(() => {
     let finishPassword: (password: string) => void = () => {
       throw new Error('Password read not started');
     };
@@ -378,21 +367,10 @@ describe('CacheWarm first account hydration', () => {
     switchAccount();
     finishPassword('synthetic-password');
     flushMicrotasks();
-    const request = http.expectOne('https://example.org/API/CacheWarm');
-    expect(new URLSearchParams(request.request.body).get('username')).toBe(
-      'synthetic-user'
-    );
+    http.expectNone('https://example.org/API/CacheWarm');
     expect(accounts.getPassword).toHaveBeenCalledOnceWith('synthetic-account');
-    request.flush({ ok: true, userapi: { result: { success: true, profile } }, preferences: { preferences: prefs } });
-    flushMicrotasks();
-    expect(auth.commitProfileForSession).toHaveBeenCalledOnceWith(
-      { accountId: 'synthetic-account', revision: 0 }, profile
-    );
-    expect(auth.applyActiveProfile).not.toHaveBeenCalled();
-    expect(preferences.persistPreferencesForAccount).toHaveBeenCalledOnceWith(
-      'synthetic-account',
-      prefs
-    );
+    expect(auth.commitProfileForSession).not.toHaveBeenCalled();
+    expect(preferences.persistPreferencesForAccount).not.toHaveBeenCalled();
   }));
 
   for (const listapi of [
@@ -469,9 +447,7 @@ describe('CacheWarm first account hydration', () => {
     flushMicrotasks();
     expect(auth.refreshActiveProfile).not.toHaveBeenCalled();
     expect(lists.fetchUserLists).not.toHaveBeenCalled();
-    expect(preferences.fetchForAccount).toHaveBeenCalledOnceWith(
-      'synthetic-account', 'synthetic-user', 'synthetic-password'
-    );
+    expect(preferences.fetchForAccount).not.toHaveBeenCalled();
   }));
 
   it('does not commit profile data from an unsuccessful bundled section', fakeAsync(() => {

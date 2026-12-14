@@ -65,6 +65,17 @@ export class AuthService {
       : null;
   }
 
+  isActiveProfileSession(session: ActiveProfileSession | null): boolean {
+    return !!session && this.snapshot().isLoggedIn &&
+      this.isCurrentSession(session.accountId, session.revision);
+  }
+
+  async updatePasswordForSession(session: ActiveProfileSession, password: string): Promise<void> {
+    await this.queueSessionStorage(async () => {
+      if (this.isActiveProfileSession(session)) await this.accounts.setPassword(session.accountId, password);
+    });
+  }
+
   async commitProfileForSession(session: ActiveProfileSession, profile: any): Promise<boolean> {
     return this.queueSessionStorage(async () => {
       if (!this.isCurrentSession(session.accountId, session.revision)) return false;
@@ -168,13 +179,19 @@ export class AuthService {
       if (!this.isCurrentIntent(revision)) return null;
       if (!activeId) return this.publishLoggedOut();
 
-      const [meta, cachedProfile] = await Promise.all([
-        this.accounts.getActiveAccountMeta(),
+      // Reading the accounts index may first migrate a legacy credential.
+      const meta = await this.accounts.getActiveAccountMeta();
+      if (!this.isCurrentIntent(revision)) return null;
+      if (!meta || meta.id !== activeId) return this.publishLoggedOut();
+      const [cachedProfile, password] = await Promise.all([
         this.accounts.getCachedProfile(activeId),
+        this.accounts.getPassword(activeId),
       ]);
       if (!this.isCurrentIntent(revision)) return null;
+      // Restoring a backup may bring back Preferences without the device key.
+      if (!password || !cachedProfile) return this.publishLoggedOut();
       const next: AuthState = {
-        isLoggedIn: !!meta && !!cachedProfile,
+        isLoggedIn: true,
         activeAccountId: activeId,
         activeAccountMeta: meta,
         profile: cachedProfile,
@@ -392,12 +409,15 @@ export class AuthService {
           .pipe(
             switchMap((res) => {
               if (!this.isCurrentSession(accountId, revision)) return of(this.snapshot());
-              if (!res.success || !res.profile) {
+              if (res.success === false) {
                 return from(this.invalidateActiveSession(accountId, revision, true)).pipe(
                   map(() => this.snapshot())
                 );
               }
 
+              if (!res.profile || typeof res.profile !== 'object' || Array.isArray(res.profile)) {
+                return of(this.snapshot());
+              }
               return from(this.commitProfileForSession({ accountId, revision }, res.profile)).pipe(
                 map(() => this.snapshot())
               );
